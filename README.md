@@ -46,10 +46,12 @@ Same steps for a person and for a coding agent. Python 3.11 or newer.
 
 ```bash
 python3 --version
-pip install "agno-harness[fastapi,teams,lark]"
+uv add "agno-harness[fastapi,teams,lark,otel]"
+# Or with pip:
+pip install "agno-harness[fastapi,teams,lark,otel]"
 ```
 
-With [uv](https://docs.astral.sh/uv/): `uv add "agno-harness[fastapi,teams,lark]"`.
+> Add `postgres` for production runtime storage or `sqlite` for local development (`agno-harness[fastapi,teams,postgres,otel]`).
 
 Start in the terminal. No bot account and no public URL.
 
@@ -163,11 +165,13 @@ Index: [docs/en/README.md](docs/en/README.md) · [docs/zh/README.md](docs/zh/REA
 
 | You are…                    | Start here                                                                                                                                                                                                                                    |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Notes, skills, helpers      | [07 Markdown notes](docs/en/00-agent-cookbook/07-teams-knowledge-bot.md) · [delegation](docs/en/02-interactions/06-multi-agent-delegation.md) · [skills](docs/en/02-interactions/07-skills-and-jit.md)                                        |
+| Using Claude / Cursor to build or migrate | [08 Coding agent & migration guide](docs/en/00-agent-cookbook/08-coding-agent-and-migration.md)                                                                                                                                 |
+| Designing the knowledge Vault | [08 Vault knowledge architecture](docs/en/01-foundations/08-vault-knowledge-architecture.md) · [07 Markdown notes](docs/en/00-agent-cookbook/07-teams-knowledge-bot.md)                                                                     |
+| Notes, skills, helpers      | [delegation](docs/en/02-interactions/06-multi-agent-delegation.md) · [skills](docs/en/02-interactions/07-skills-and-jit.md) · [learning](docs/en/02-interactions/09-learning-and-playbook.md)                                                |
 | Compression / todos / cards | [Cookbook](docs/en/00-agent-cookbook/README.md) → [compression](docs/en/02-interactions/04-compression-and-sealing/README.md) · [todos](docs/en/02-interactions/03-todo/README.md) · [cards](docs/en/02-interactions/01-class-first-cards.md) |
 | Web refresh-and-resume      | [Web React](docs/en/03-clients/01-web-react/README.md) · [frontend-kit](resources/frontend-kit/README.md) · [attach](docs/en/03-clients/01-web-react/04-attach-and-longrun.md)                                                                |
 | Lark / Teams                | [Lark](docs/en/00-agent-cookbook/04-lark-feishu-agent.md) · [Teams](docs/en/00-agent-cookbook/03-teams-bot-agent.md)                                                                                                                          |
-| HITL                        | [HITL](docs/en/02-interactions/02-hitl-and-actions/README.md)                                                                                                                                                                                 |
+| HITL / Tracing              | [HITL](docs/en/02-interactions/02-hitl-and-actions/README.md) · [Observability (Langfuse/OTLP)](docs/en/01-foundations/04-observability.md)                                                                                                   |
 
 
 ---

@@ -44,10 +44,12 @@ agno-harness 把这一层接好。你还是写它该干什么。同一套进终�
 
 ```bash
 python3 --version
-pip install "agno-harness[fastapi,teams,lark]"
+uv add "agno-harness[fastapi,teams,lark,otel]"
+# 或用 pip：
+pip install "agno-harness[fastapi,teams,lark,otel]"
 ```
 
-用 [uv](https://docs.astral.sh/uv/) 时：`uv add "agno-harness[fastapi,teams,lark]"`。
+> 生产环境运行时存储加 `postgres`，本地开发加 `sqlite`（如 `agno-harness[fastapi,teams,postgres,otel]`）。
 
 先从终端开始。不用申请机器人，也不用公网地址。
 

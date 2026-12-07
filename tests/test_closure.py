@@ -357,12 +357,7 @@ def test_strip_stream_ui_keeps_header_cards_for_history():
     assert header["article_id"] == "acme-636"
     assert history.endswith('Tap **Start writing**, or reply "start".')
 
-    rows = (
-        "<stream-ui>\n"
-        '{"schema": "weather_list"}\n'
-        '{"city": "Paris", "temp": 12}\n'
-        "</stream-ui>"
-    )
+    rows = '<stream-ui>\n{"schema": "weather_list"}\n{"city": "Paris", "temp": 12}\n</stream-ui>'
     assert strip_stream_ui(rows, keep_header_cards=True) == "[weather_list]"
 
 

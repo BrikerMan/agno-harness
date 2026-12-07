@@ -325,7 +325,9 @@ def test_workspace_multi_mounts_permissions_aliases_handlers_and_diff(tmp_path: 
     (playbook_dir / "glossaries").mkdir(parents=True)
     (playbook_dir / "scopes").mkdir(parents=True)
     (playbook_dir / "playbook.md").write_text("# Playbook\nRule 1.\n", encoding="utf-8")
-    (playbook_dir / "glossaries" / "games.md").write_text("Star Quest -> 星际探险\n", encoding="utf-8")
+    (playbook_dir / "glossaries" / "games.md").write_text(
+        "Star Quest -> 星际探险\n", encoding="utf-8"
+    )
     (playbook_dir / "scopes" / "secret.md").write_text("Private note\n", encoding="utf-8")
 
     handler_calls: list[tuple[str, str, str]] = []

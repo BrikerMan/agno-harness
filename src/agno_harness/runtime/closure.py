@@ -472,7 +472,9 @@ def strip_stream_ui(text: str | None, *, keep_header_cards: bool = False) -> str
         if keep_header_cards and closed and header_raw.startswith("<stream-ui"):
             card = _header_only_card(stripped_body)
             if card is not None:
-                kept.append("<stream-ui>\n" + json.dumps(card, ensure_ascii=False) + "\n</stream-ui>")
+                kept.append(
+                    "<stream-ui>\n" + json.dumps(card, ensure_ascii=False) + "\n</stream-ui>"
+                )
                 return f"\n\x00kept-card-{len(kept) - 1}\x00\n"
 
         schema = ""

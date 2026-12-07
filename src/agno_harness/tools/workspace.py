@@ -282,9 +282,7 @@ class WorkspaceToolkit(Toolkit):
                 return mount
         return None
 
-    def _route_mount_path(
-        self, raw_path: str
-    ) -> tuple[WorkspaceMount | None, str, str | None]:
+    def _route_mount_path(self, raw_path: str) -> tuple[WorkspaceMount | None, str, str | None]:
         clean = self._clean_rel(raw_path)
         parts = [p for p in clean.split("/") if p]
         if ".." in parts:
@@ -320,14 +318,14 @@ class WorkspaceToolkit(Toolkit):
         return [(mount, clean) for mount in self.mounts]
 
     def _is_hidden(self, path: Path, mount: WorkspaceMount | None = None) -> bool:
-        hidden = mount.hidden_names if (mount and mount.hidden_names is not None) else self.hidden_names
+        hidden = (
+            mount.hidden_names if (mount and mount.hidden_names is not None) else self.hidden_names
+        )
         if path.name in hidden:
             return True
         return path.name.startswith(".") and path.name not in {".", ".."}
 
-    def _is_blocked(
-        self, path: Path, root: Path, mount: WorkspaceMount | None = None
-    ) -> bool:
+    def _is_blocked(self, path: Path, root: Path, mount: WorkspaceMount | None = None) -> bool:
         """True when ``path`` is a credential file or blocked by mount policy."""
         try:
             rel = path.relative_to(root).as_posix()
@@ -335,9 +333,15 @@ class WorkspaceToolkit(Toolkit):
             return False
         if rel == ".":
             return False
-        if self.block_credentials and not any(fnmatch(rel, p) for p in self.allow_paths) and is_credential_path(rel):
+        if (
+            self.block_credentials
+            and not any(fnmatch(rel, p) for p in self.allow_paths)
+            and is_credential_path(rel)
+        ):
             return True
-        return bool(mount is not None and mount.is_path_blocked is not None and mount.is_path_blocked(rel))
+        return bool(
+            mount is not None and mount.is_path_blocked is not None and mount.is_path_blocked(rel)
+        )
 
     def _resolve_in_root(
         self,
@@ -350,7 +354,10 @@ class WorkspaceToolkit(Toolkit):
         clean = self._clean_rel(rel_path)
         parts = [p for p in clean.split("/") if p]
         if ".." in parts:
-            return None, f"Security error: path {raw_display or rel_path!r} escapes workspace root {root}"
+            return (
+                None,
+                f"Security error: path {raw_display or rel_path!r} escapes workspace root {root}",
+            )
 
         resolver = mount.file_resolver if mount is not None else self.file_resolver
         target: Path | None = None
@@ -367,7 +374,10 @@ class WorkspaceToolkit(Toolkit):
         try:
             rel_posix = target.relative_to(root.resolve()).as_posix()
         except ValueError:
-            return None, f"Security error: path {raw_display or rel_path!r} escapes workspace root {root}"
+            return (
+                None,
+                f"Security error: path {raw_display or rel_path!r} escapes workspace root {root}",
+            )
 
         if rel_posix != ".":
             if (
@@ -379,7 +389,11 @@ class WorkspaceToolkit(Toolkit):
                     f"Access denied: {raw_display or rel_path!r} looks like a credential file. "
                     "Ask the operator to list it in `allow_paths` if the agent needs it."
                 )
-            if mount is not None and mount.is_path_blocked is not None and mount.is_path_blocked(rel_posix):
+            if (
+                mount is not None
+                and mount.is_path_blocked is not None
+                and mount.is_path_blocked(rel_posix)
+            ):
                 return None, (
                     f"Security error: Access denied to internal path '{raw_display or rel_path}'."
                 )
@@ -411,9 +425,7 @@ class WorkspaceToolkit(Toolkit):
             return None, Path(), "", None, route_err
         mount_root = self._resolve_mount_root(mount, run_context).resolve()
         prefix = mount.prefix.strip("/")
-        target, err = self._resolve_in_root(
-            sub_path, mount_root, mount=mount, raw_display=raw_path
-        )
+        target, err = self._resolve_in_root(sub_path, mount_root, mount=mount, raw_display=raw_path)
         return mount, mount_root, prefix, target, err
 
     @staticmethod
@@ -802,7 +814,9 @@ class WorkspaceToolkit(Toolkit):
         if not rendered:
             return f"No differences between '{path_a}' and '{path_b}'."
         if len(rendered) > 12_000:
-            rendered = rendered[:12_000] + f"\n... [diff truncated, {len(rendered) - 12_000} more chars]"
+            rendered = (
+                rendered[:12_000] + f"\n... [diff truncated, {len(rendered) - 12_000} more chars]"
+            )
         return rendered
 
     # ------------------------------------------------------------------
@@ -851,7 +865,9 @@ class WorkspaceToolkit(Toolkit):
             if mount is not None and mount.on_write is not None:
                 mount.on_write(rel_in_mount, target_path)
             display_path = self._format_display_path(target_path, root, prefix)
-            return f"Successfully wrote {len(content)} characters to '{display_path}' (mode: {mode})."
+            return (
+                f"Successfully wrote {len(content)} characters to '{display_path}' (mode: {mode})."
+            )
         except Exception as exc:
             return f"Error writing to '{path}': {exc}"
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.18
+
+### Added
+
+- **Obsidian-style Markdown Vault knowledge architecture guide** (`docs/en/01-foundations/08-vault-knowledge-architecture.md`): recommended layered Vault template, `WorkspaceMount` per-folder read/write isolation, Vault vs. Postgres (runtime-only) vs. live database boundaries, and the **S3/COS + local disk full-mirror** production deployment pattern.
+- **Coding agent quickstart & migration guide** (`docs/en/00-agent-cookbook/08-coding-agent-and-migration.md`): copy-pasteable prompts for starting new agents or migrating existing prototypes onto `agno-harness`, plus a 6-item production readiness checklist.
+- **PyPI Trusted Publishing workflow** (`.github/workflows/publish.yml`) triggered on `v*` tags and `workflow_dispatch`.
+- **Langfuse / OTLP tracing defaults** in the `agno-harness init` `.env.example` template and `otel` extra in the generated `pyproject.toml`.
+
+### Changed
+
+- Updated README (`README.md`, `README_zh.md`) and project template for PyPI installation (`agno-harness[fastapi,teams,lark,otel]`) and updated `[project.urls]` to `BrikerMan/agno-harness`.
+- Bump package version to `0.3.18`.
+
 ## 0.3.17
 
 ### Fixed

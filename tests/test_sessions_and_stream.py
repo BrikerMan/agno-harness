@@ -238,7 +238,9 @@ async def test_fallback_model_reset_discards_aborted_primary_stream():
     async for ev in translator.feed(SimpleNamespace(event="ModelRequestStarted")):
         collector.feed(ev)
     async for ev in translator.feed(
-        SimpleNamespace(event="RunContent", content="Ready for a new article — I just need the brief.")
+        SimpleNamespace(
+            event="RunContent", content="Ready for a new article — I just need the brief."
+        )
     ):
         collector.feed(ev)
 
@@ -267,14 +269,14 @@ def test_subagent_stream_text_does_not_leak_into_parent_collector():
             tool_call_id="t1", tool_call_name="delegate_subagent", parent_message_id="m1"
         )
     )
-    collector.feed(CustomEvent(name="subagent.start", value={"name": "SiteStats", "subRunId": "s1"}))
+    collector.feed(
+        CustomEvent(name="subagent.start", value={"name": "SiteStats", "subRunId": "s1"})
+    )
     collector.feed(
         TextMessageContentEvent(message_id="sub-m1", delta="SiteStats internal stream answer. ")
     )
     collector.feed(CustomEvent(name="subagent.end", value={"name": "SiteStats", "subRunId": "s1"}))
-    collector.feed(
-        TextMessageContentEvent(message_id="m2", delta="Parent relayed answer once.")
-    )
+    collector.feed(TextMessageContentEvent(message_id="m2", delta="Parent relayed answer once."))
     assert collector.finalize().text == "Parent relayed answer once."
 
 

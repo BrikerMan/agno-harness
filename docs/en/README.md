@@ -19,6 +19,7 @@ Local terminal, then Web, Teams, and Lark.
 5. [05 Multi-agent delegation](00-agent-cookbook/05-multi-agent-team.md)
 6. [06 Attachments, chime-in, logs, audit](00-agent-cookbook/06-advanced-fancy-modules.md)
 7. [07 Markdown notes](00-agent-cookbook/07-teams-knowledge-bot.md)
+8. [08 Coding agent quickstart & migration](00-agent-cookbook/08-coding-agent-and-migration.md)
 
 Cookbook index: [00-agent-cookbook/README.md](00-agent-cookbook/README.md)
 
@@ -35,6 +36,7 @@ Cookbook index: [00-agent-cookbook/README.md](00-agent-cookbook/README.md)
 5. [05 Persistence and long runs](01-foundations/05-persistence-and-longruns/README.md)
 6. [06 Testing and verification](01-foundations/06-testing-and-verification.md)
 7. [07 Writing an agent](01-foundations/07-writing-an-agent.md)
+8. [08 Vault knowledge architecture](01-foundations/08-vault-knowledge-architecture.md)
 
 ### 2.2 Interactions
 

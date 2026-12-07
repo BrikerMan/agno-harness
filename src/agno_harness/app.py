@@ -531,7 +531,9 @@ class RelayApp:
                 return None
 
         # 3. Handle session-level control commands (/reset, /new), including after an @mention in group chats
-        cmd_text = re.sub(r"^(?:<at[^>]*>.*?</at>\s*|@\S+\s*)+", "", text, flags=re.IGNORECASE).strip()
+        cmd_text = re.sub(
+            r"^(?:<at[^>]*>.*?</at>\s*|@\S+\s*)+", "", text, flags=re.IGNORECASE
+        ).strip()
         if cmd_text.lower() in ("/reset", "/new", "/clear"):
             await self.session_manager.close_session(key, reason="user_command")
             outbound = OutboundMessage(

@@ -2,4 +2,4 @@
 name = "agent-app"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["agno-harness[fastapi,teams,lark,sqlite]"]
+dependencies = ["agno-harness[fastapi,teams,lark,sqlite,otel]>=0.3.18"]
