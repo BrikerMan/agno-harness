@@ -27,6 +27,20 @@ from agno.models.base import Model
 from agno.models.message import Message
 from agno.models.utils import get_model
 
+from .compression_guard import (
+    DEFAULT_CHECKPOINT_MAX_TOKENS,
+    _positive_int,
+    _read_model_context_window,
+    _read_model_max_output_tokens,
+    _scoped_checkpoint_model,
+    count_messages_tokens,
+    count_string_tokens,
+    count_tools_tokens,
+    get_tiktoken_encoding,
+    guard_overflow_tool_results,
+    truncate_text_to_tokens,
+)
+
 if TYPE_CHECKING:
     from ag_ui.core import BaseEvent
     from agno.metrics import RunMetrics
@@ -70,94 +84,6 @@ Rules:
 - Match the language of the conversation (use Chinese if the conversation is in Chinese, English if English).
 - Start directly with '# CONTEXT CHECKPOINT'.
 """
-
-# Lazy cache for tiktoken encoding
-_ENCODINGS: dict[str, Any] = {}
-
-
-def get_tiktoken_encoding(encoding_name: str = "cl100k_base") -> Any:
-    """Retrieve or lazily initialize a tiktoken encoding instance."""
-    if encoding_name in _ENCODINGS:
-        return _ENCODINGS[encoding_name]
-    try:
-        import tiktoken
-
-        enc = tiktoken.get_encoding(encoding_name)
-        _ENCODINGS[encoding_name] = enc
-        return enc
-    except Exception as exc:
-        logger.debug("Failed to initialize tiktoken encoding %s: %s", encoding_name, exc)
-        return None
-
-
-def count_string_tokens(text: str | None, encoding: Any = None) -> int:
-    """Count tokens in text with tiktoken, falling back to 4 chars per token."""
-    if not text:
-        return 0
-    if encoding is not None:
-        try:
-            return len(encoding.encode(str(text)))
-        except Exception:
-            pass
-    return max(1, len(str(text)) // 4)
-
-
-def count_messages_tokens(
-    messages: list[Message] | None,
-    encoding_name: str = "cl100k_base",
-) -> int:
-    """Accurately count total tokens across a list of Messages."""
-    if not messages:
-        return 0
-    encoding = get_tiktoken_encoding(encoding_name)
-    total_tokens = 3  # every reply is primed with <|im_start|>assistant<|im_sep|>
-    for msg in messages:
-        total_tokens += 4  # message overhead: <|im_start|>{role}\n{content}<|im_end|>\n
-        if msg.role:
-            total_tokens += count_string_tokens(msg.role, encoding)
-        if msg.content:
-            total_tokens += count_string_tokens(str(msg.content), encoding)
-        if msg.name:
-            total_tokens += count_string_tokens(msg.name, encoding)
-        if msg.tool_call_id:
-            total_tokens += count_string_tokens(msg.tool_call_id, encoding)
-        if msg.tool_calls:
-            for tc in msg.tool_calls:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else getattr(tc, "function", {})
-                fn_name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", "")
-                fn_args = (
-                    fn.get("arguments") if isinstance(fn, dict) else getattr(fn, "arguments", "")
-                )
-                total_tokens += count_string_tokens(str(fn_name), encoding)
-                total_tokens += count_string_tokens(str(fn_args), encoding)
-    return total_tokens
-
-
-def count_tools_tokens(
-    tools: list[Any] | None,
-    encoding_name: str = "cl100k_base",
-) -> int:
-    """Count token overhead of tool schema definitions sent to the model."""
-    if not tools:
-        return 0
-    encoding = get_tiktoken_encoding(encoding_name)
-    total_tokens = 0
-    for t in tools:
-        if isinstance(t, dict):
-            total_tokens += count_string_tokens(json.dumps(t, ensure_ascii=False), encoding)
-        elif hasattr(t, "to_dict") and callable(t.to_dict):
-            try:
-                total_tokens += count_string_tokens(
-                    json.dumps(t.to_dict(), ensure_ascii=False), encoding
-                )
-            except Exception:
-                total_tokens += count_string_tokens(str(t), encoding)
-        elif hasattr(t, "__dict__"):
-            total_tokens += count_string_tokens(str(t.__dict__), encoding)
-        else:
-            total_tokens += count_string_tokens(str(t), encoding)
-    return total_tokens
-
 
 def reorganize_messages_with_checkpoint(
     messages: list[Message],
@@ -295,8 +221,14 @@ class SmartCompressionManager(CompressionManager):
     max_single_tool_chars: int = 1500
     use_llm: bool = True
     llm_timeout: float = 15.0
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    checkpoint_max_tokens: int = DEFAULT_CHECKPOINT_MAX_TOKENS
+    overflow_safety_margin_tokens: int | None = None
     last_checkpoint: dict[str, Any] | None = None
     stats: dict[str, Any] = field(default_factory=dict)
+    _runtime_model: Model | None = field(default=None, init=False, repr=False)
+    _last_tools_tokens: int = field(default=0, init=False, repr=False)
 
     def _log(self, msg: str, *args: Any) -> None:
         formatted = msg % args if args else msg
@@ -307,6 +239,85 @@ class SmartCompressionManager(CompressionManager):
         except Exception:
             logger.info("%s", formatted)
 
+    def _resolve_context_window(self, model: Any = None) -> int | None:
+        for candidate in (self.context_window, _read_model_context_window(model), _read_model_context_window(self._runtime_model), _read_model_context_window(self.model)):
+            val = _positive_int(candidate)
+            if val is not None:
+                return val
+        return None
+
+    def _resolve_max_output_tokens(self, model: Any = None) -> int:
+        for candidate in (
+            self.max_output_tokens,
+            _read_model_max_output_tokens(model),
+            _read_model_max_output_tokens(self._runtime_model),
+            _read_model_max_output_tokens(self.model),
+        ):
+            val = _positive_int(candidate)
+            if val is not None:
+                return val
+        return 0
+
+    def _resolve_safety_margin(self, context_window: int) -> int:
+        if (
+            self.overflow_safety_margin_tokens is not None
+            and not isinstance(self.overflow_safety_margin_tokens, bool)
+            and self.overflow_safety_margin_tokens >= 0
+        ):
+            return self.overflow_safety_margin_tokens
+        return min(16384, max(int(context_window * 0.05), min(4096, context_window // 10)))
+
+    def _hard_input_limit(
+        self,
+        *,
+        model: Any = None,
+        reserved_output: int,
+        extra_tokens: int = 0,
+    ) -> int | None:
+        ctx = self._resolve_context_window(model)
+        if ctx is None:
+            return None
+        margin = self._resolve_safety_margin(ctx)
+        return max(128, ctx - max(0, reserved_output) - margin - max(0, extra_tokens))
+
+    def _apply_overflow_guard(
+        self,
+        messages: list[Message],
+        *,
+        max_messages_tokens: int,
+        phase: str,
+    ) -> dict[str, int]:
+        result = guard_overflow_tool_results(
+            messages,
+            max_messages_tokens=max_messages_tokens,
+            encoding_name=self.encoding_name,
+        )
+        if result["truncated_count"] > 0:
+            self.stats["overflow_truncations"] = (
+                self.stats.get("overflow_truncations", 0) + result["truncated_count"]
+            )
+            self.stats["overflow_tokens_trimmed"] = (
+                self.stats.get("overflow_tokens_trimmed", 0) + result["tokens_trimmed"]
+            )
+            logger.warning(
+                "[SmartCompression] Guarded overflow (%s): truncated %d tool msg(s), msgs %d -> %d tokens (budget=%d)",
+                phase,
+                result["truncated_count"],
+                result["tokens_before"],
+                result["tokens_after"],
+                max_messages_tokens,
+            )
+            if self.debug_mode:
+                self._log(
+                    "[SmartCompression] 🛡️ Guarded overflow (%s): truncated %d tool msg(s), %d -> %d tokens (limit: %d)",
+                    phase,
+                    result["truncated_count"],
+                    result["tokens_before"],
+                    result["tokens_after"],
+                    max_messages_tokens,
+                )
+        return result
+
     def should_compress(
         self,
         messages: list[Message],
@@ -315,6 +326,9 @@ class SmartCompressionManager(CompressionManager):
         response_format: Any = None,
     ) -> bool:
         """Check if messages exceed trigger token limit using tiktoken."""
+        if model is not None:
+            self._runtime_model = model
+
         if not self.compress_tool_results:
             if self.debug_mode:
                 self._log(
@@ -325,9 +339,21 @@ class SmartCompressionManager(CompressionManager):
         msg_count = len(messages) if messages else 0
         messages_tokens = count_messages_tokens(messages, self.encoding_name) if messages else 0
         tools_tokens = count_tools_tokens(tools, self.encoding_name)
+        self._last_tools_tokens = tools_tokens
         total_tokens = messages_tokens + tools_tokens
 
         if msg_count < self.min_messages:
+            main_limit = self._hard_input_limit(
+                model=model,
+                reserved_output=self._resolve_max_output_tokens(model),
+                extra_tokens=tools_tokens,
+            )
+            if main_limit is not None and messages_tokens > main_limit and messages:
+                self._apply_overflow_guard(
+                    messages,
+                    max_messages_tokens=main_limit,
+                    phase="pre_llm_min_messages",
+                )
             if self.debug_mode:
                 self._log(
                     "[SmartCompression] 🔍 Pre-LLM Check: %d msgs (< min_messages %d), %d tokens (msgs: %d, tools: %d) -> SKIP",
@@ -340,6 +366,18 @@ class SmartCompressionManager(CompressionManager):
             return False
 
         should = total_tokens >= self.trigger_token_limit
+        if not should:
+            main_limit = self._hard_input_limit(
+                model=model,
+                reserved_output=self._resolve_max_output_tokens(model),
+                extra_tokens=tools_tokens,
+            )
+            if main_limit is not None and messages_tokens > main_limit and messages:
+                self._apply_overflow_guard(
+                    messages,
+                    max_messages_tokens=main_limit,
+                    phase="pre_llm_below_trigger",
+                )
 
         if self.debug_mode:
             status = (
@@ -448,8 +486,9 @@ class SmartCompressionManager(CompressionManager):
                     orig_msg_count,
                 )
 
+            active_model = self.model if self.model is not None else self._runtime_model
             model_instance = (
-                self.model if hasattr(self.model, "aresponse") else get_model(self.model)
+                active_model if hasattr(active_model, "aresponse") else get_model(active_model)
             )
             if not model_instance:
                 self._log(
@@ -458,17 +497,62 @@ class SmartCompressionManager(CompressionManager):
                 return
 
             prompt = self.checkpoint_instructions or DEFAULT_IN_CONTEXT_CHECKPOINT_PROMPT
+            model_max_out = self._resolve_max_output_tokens(model_instance)
+            cp_cap = _positive_int(self.checkpoint_max_tokens)
+            if model_max_out > 0 and cp_cap is not None:
+                effective_cp_max_out = min(model_max_out, cp_cap)
+            else:
+                effective_cp_max_out = cp_cap or model_max_out
+
+            prompt_tokens = count_messages_tokens(
+                [Message(role="user", content=prompt)], self.encoding_name
+            )
+            cp_limit = self._hard_input_limit(
+                model=model_instance,
+                reserved_output=effective_cp_max_out,
+                extra_tokens=prompt_tokens,
+            )
+            if cp_limit is not None:
+                pre_guard = self._apply_overflow_guard(
+                    messages,
+                    max_messages_tokens=cp_limit,
+                    phase="pre_checkpoint",
+                )
+                if (
+                    pre_guard["truncated_count"] > 0
+                    and span is not None
+                    and hasattr(span, "set_attribute")
+                ):
+                    span.set_attribute(
+                        "compression.pre_guard_truncated_count", pre_guard["truncated_count"]
+                    )
+                    span.set_attribute(
+                        "compression.pre_guard_tokens_trimmed", pre_guard["tokens_trimmed"]
+                    )
+
             checkpoint_request_messages = list(messages) + [
                 Message(role="user", content=prompt),
             ]
 
             t0 = time.perf_counter()
-            response = await model_instance.aresponse(messages=checkpoint_request_messages)
+            with _scoped_checkpoint_model(model_instance, effective_cp_max_out) as cp_model:
+                response = await cp_model.aresponse(messages=checkpoint_request_messages)
             elapsed = time.perf_counter() - t0
 
+            main_limit = self._hard_input_limit(
+                model=model_instance,
+                reserved_output=model_max_out,
+                extra_tokens=self._last_tools_tokens,
+            )
             checkpoint_text = response.content or ""
             if not checkpoint_text:
                 self._log("[SmartCompression] ⚠️ Checkpoint LLM returned empty response.")
+                if main_limit is not None:
+                    self._apply_overflow_guard(
+                        messages,
+                        max_messages_tokens=main_limit,
+                        phase="empty_checkpoint_fallback",
+                    )
                 return
 
             if run_metrics is not None:
@@ -481,6 +565,24 @@ class SmartCompressionManager(CompressionManager):
             # Reorganize messages in-place
             new_messages = reorganize_messages_with_checkpoint(messages, checkpoint_text)
             messages[:] = new_messages
+
+            if main_limit is not None:
+                post_guard = self._apply_overflow_guard(
+                    messages,
+                    max_messages_tokens=main_limit,
+                    phase="post_checkpoint",
+                )
+                if (
+                    post_guard["truncated_count"] > 0
+                    and span is not None
+                    and hasattr(span, "set_attribute")
+                ):
+                    span.set_attribute(
+                        "compression.post_guard_truncated_count", post_guard["truncated_count"]
+                    )
+                    span.set_attribute(
+                        "compression.post_guard_tokens_trimmed", post_guard["tokens_trimmed"]
+                    )
 
             compacted_tokens = count_messages_tokens(messages, self.encoding_name)
             saved_tokens = max(0, orig_tokens - compacted_tokens)
@@ -583,7 +685,9 @@ __all__ = [
     "count_string_tokens",
     "count_tools_tokens",
     "get_tiktoken_encoding",
+    "guard_overflow_tool_results",
     "make_checkpoint_hook",
     "reorganize_messages_with_checkpoint",
     "structural_prune",
+    "truncate_text_to_tokens",
 ]

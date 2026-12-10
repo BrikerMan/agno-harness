@@ -132,6 +132,7 @@ from .runtime import (
     emit_item,
     emit_text,
     get_unfinished_task,
+    guard_overflow_tool_results,
     install_sealed_history_hook,
     make_checkpoint_hook,
     make_run_scope,
@@ -145,6 +146,7 @@ from .runtime import (
     structural_prune,
     subagent_steps_parser,
     substream,
+    truncate_text_to_tokens,
     ui_block,
 )
 from .runtime.longrun import LongRunManager
@@ -226,7 +228,7 @@ from .tools import (
     todo_write,
 )
 
-__version__ = "0.3.15"
+__version__ = "0.3.19"
 install_sealed_history_hook()
 
 
@@ -446,6 +448,7 @@ __all__ = [
     "emit_text",
     "format_todo_list",
     "get_unfinished_task",
+    "guard_overflow_tool_results",
     "html_to_markdown",
     "install_sealed_history_hook",
     "lark_post_to_markdown",
@@ -477,5 +480,6 @@ __all__ = [
     "teams_html_to_markdown",
     "teams_messaging_endpoint",
     "todo_write",
+    "truncate_text_to_tokens",
     "ui_block",
 ]

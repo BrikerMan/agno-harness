@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.19
+
+### Added
+
+- **Tail-first context overflow guard for `SmartCompressionManager`** (`agno_harness.runtime.compression_guard`, exported as `guard_overflow_tool_results` and `truncate_text_to_tokens`):
+  - Zero-overhead no-op on normal tool results and when `context_window` is unset.
+  - Automatically guards against context-window 400s in three paths: below `min_messages` / below `trigger_token_limit`, pre-checkpoint summarization (truncating newest/tail `role="tool"` messages first with 70/30 head+tail preservation so older KV-cache prefix stays intact), and post-checkpoint reorganization (plus empty-checkpoint fallback).
+- **Automatic model limit reading & 20K checkpoint output cap**:
+  - `SmartCompressionManager` dynamically reads `max_completion_tokens` / `max_tokens` / `max_output_tokens` and `context_window` directly from the active `model` when not explicitly overridden.
+  - Caps checkpoint summarization output to `checkpoint_max_tokens = 20480` (or the model's own smaller output limit) via a concurrency-safe shallow model copy without mutating shared `Model` instances.
+
+### Changed
+
+- Bump package version to `0.3.19`.
+
 ## 0.3.18
 
 ### Added

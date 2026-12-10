@@ -27,8 +27,10 @@ from .closure import (
 )
 from .compression import (
     SmartCompressionManager,
+    guard_overflow_tool_results,
     make_checkpoint_hook,
     structural_prune,
+    truncate_text_to_tokens,
 )
 from .hitl import ResumeRequest, describe_pause, detect_resume, encode_tool_result
 from .inspector import InspectorRegistry, RunInspector
@@ -134,5 +136,7 @@ __all__ = [
     "seal_session_run",
     "strip_stream_ui",
     "SmartCompressionManager",
+    "guard_overflow_tool_results",
     "structural_prune",
+    "truncate_text_to_tokens",
 ]
