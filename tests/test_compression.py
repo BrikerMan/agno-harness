@@ -69,7 +69,11 @@ async def test_normal_large_tool_result_untouched() -> None:
     messages = [
         Message(role="system", content="system instructions"),
         Message(role="user", content="check records"),
-        Message(role="assistant", content="", tool_calls=[{"function": {"name": "read", "arguments": "{}"}}]),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=[{"function": {"name": "read", "arguments": "{}"}}],
+        ),
         Message(role="tool", content=tool_text, tool_name="read"),
     ]
 
@@ -219,7 +223,11 @@ async def test_auto_reads_context_window_and_max_tokens_from_model() -> None:
     messages = [
         Message(role="system", content="sys"),
         Message(role="user", content="u1"),
-        Message(role="assistant", content="", tool_calls=[{"function": {"name": "t", "arguments": "{}"}}]),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=[{"function": {"name": "t", "arguments": "{}"}}],
+        ),
         Message(role="tool", content=giant, tool_name="t"),
     ]
 

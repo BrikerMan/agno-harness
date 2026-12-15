@@ -34,6 +34,7 @@ import re
 from typing import Any
 
 from agno.models.message import Message
+from agno.run.agent import RunOutput
 from agno.run.base import RunStatus
 from agno.session.agent import AgentSession
 
@@ -141,14 +142,19 @@ _RUN_FLUSH_BACKOFF = (0.05, 0.15, 0.3)
 
 
 async def _find_run_with_grace(
-    db: Any, session_id: str, run_id: str | None
+    db: Any,
+    session_id: str,
+    run_id: str | None,
+    *,
+    allow_fallback_latest: bool = True,
 ) -> tuple[AgentSession | None, Any]:
     """Load the session and the run to seal.
 
     On cancel or error Agno writes the interrupted run from its own cleanup
     path, which can land after the harness starts sealing. When ``run_id`` is
-    known but not stored yet, re-read a few times before falling back to the
-    most recent run (the previous behaviour).
+    known but not stored yet, re-read a few times before optionally falling back
+    to the most recent run. Passing ``allow_fallback_latest=False`` refuses to
+    corrupt an earlier healthy run when the target ``run_id`` is absent.
     """
     attempts = len(_RUN_FLUSH_BACKOFF) + 1 if run_id else 1
     session: AgentSession | None = None
@@ -164,7 +170,7 @@ async def _find_run_with_grace(
         if attempt < attempts - 1:
             await asyncio.sleep(_RUN_FLUSH_BACKOFF[attempt])
     runs = getattr(session, "runs", None) if session else None
-    if not runs:
+    if not runs or not allow_fallback_latest:
         return session, None
     logger.warning(
         "run %s not stored in session %s after waiting; sealing the latest run instead",
@@ -182,6 +188,8 @@ async def _persist_run_change(
     session_changed: bool = False,
 ) -> None:
     """Persist an edited run (and optionally its session)."""
+    if session_changed:
+        await _upsert_db_session(db, session)
     upsert_run = getattr(db, "upsert_run", None)
     if callable(upsert_run):
         try:
@@ -193,12 +201,11 @@ async def _persist_run_change(
             if inspect.isawaitable(res):
                 await res
         except NotImplementedError:
-            await _upsert_db_session(db, session)
-            return
-        if session_changed:
-            await _upsert_db_session(db, session)
+            if not session_changed:
+                await _upsert_db_session(db, session)
         return
-    await _upsert_db_session(db, session)
+    if not session_changed:
+        await _upsert_db_session(db, session)
 
 
 def _extract_first_task_prompt(session: AgentSession) -> str | None:
@@ -281,6 +288,34 @@ async def clear_unfinished_task(db: Any, session_id: str) -> None:
         await _upsert_db_session(db, session)
 
 
+def _build_crash_summary(
+    *,
+    reason: str,
+    partial_content: str | None,
+    progress_snapshot: dict[str, Any] | None,
+) -> str:
+    if partial_content and partial_content.strip():
+        return partial_content.strip()
+    lines: list[str] = [f"[{sanitize_reason(reason)}]"]
+    if isinstance(progress_snapshot, dict):
+        summary = str(progress_snapshot.get("task_summary") or "").strip()
+        if summary:
+            lines.append(f"Task: {summary}")
+        tools = progress_snapshot.get("recent_tools")
+        if isinstance(tools, list) and tools:
+            tool_names = [
+                f"{t.get('tool_name', 'tool')}({t.get('status', 'done')})"
+                for t in tools
+                if isinstance(t, dict)
+            ]
+            if tool_names:
+                lines.append("Completed steps: " + ", ".join(tool_names))
+        tail = str(progress_snapshot.get("partial_text_tail") or "").strip()
+        if tail:
+            lines.append(tail)
+    return "\n".join(lines)
+
+
 async def seal_session_run(
     db: Any,
     session_id: str,
@@ -290,6 +325,10 @@ async def seal_session_run(
     is_error: bool = False,
     extra_metadata: dict[str, Any] | None = None,
     partial_content: str | None = None,
+    allow_fallback_latest: bool = False,
+    synthesize_if_missing: bool = False,
+    fallback_task_text: str | None = None,
+    progress_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     """Seal an interrupted run in the session database.
 
@@ -297,12 +336,65 @@ async def seal_session_run(
     message history, attaches any partial streamed output to the assistant message,
     and marks ``run.metadata["sealed"] = True``. The true run status (CANCELLED / ERROR)
     is preserved for reporting and audit integrity.
+
+    When ``run_id`` is explicitly provided and missing (for example after a hard crash
+    or OOM before Agno flushed the run), ``allow_fallback_latest=False`` prevents
+    corrupting an earlier healthy run. Pass ``synthesize_if_missing=True`` to record
+    a synthetic sealed run from ``fallback_task_text`` and ``progress_snapshot``.
     """
     if db is None or not session_id:
         return False
 
-    session, target_run = await _find_run_with_grace(db, session_id, run_id)
-    if session is None or target_run is None:
+    session, target_run = await _find_run_with_grace(
+        db, session_id, run_id, allow_fallback_latest=allow_fallback_latest
+    )
+    synthesized = False
+    if target_run is None:
+        if not (synthesize_if_missing and run_id):
+            return False
+        task_text = (
+            (fallback_task_text or "").strip()
+            or (
+                str(progress_snapshot.get("task_text") or "").strip()
+                if isinstance(progress_snapshot, dict)
+                else ""
+            )
+            or "[Interrupted task]"
+        )
+        synth_summary = _build_crash_summary(
+            reason=reason,
+            partial_content=partial_content,
+            progress_snapshot=progress_snapshot,
+        )
+        resolved_agent_id = getattr(session, "agent_id", None) if session is not None else None
+        if not resolved_agent_id and not (
+            session is not None and getattr(session, "team_id", None)
+        ):
+            resolved_agent_id = "agent"
+        target_run = RunOutput(
+            run_id=run_id,
+            agent_id=resolved_agent_id,
+            session_id=session_id,
+            status=RunStatus.error if is_error else RunStatus.cancelled,
+            content=synth_summary,
+            messages=[
+                Message(role="user", content=task_text, add_to_agent_memory=True),
+                Message(role="assistant", content=synth_summary, add_to_agent_memory=True),
+            ],
+            metadata={"synthesized_from_crash": True},
+        )
+        if session is None:
+            session = AgentSession(
+                session_id=session_id,
+                agent_id=resolved_agent_id,
+                runs=[target_run],
+            )
+        else:
+            if session.runs is None:
+                session.runs = []
+            session.runs.append(target_run)
+        synthesized = True
+    elif session is None:
         return False
 
     if getattr(target_run, "metadata", None) is None:
@@ -398,7 +490,7 @@ async def seal_session_run(
                     ensure_ascii=False,
                 )
 
-    session_changed = False
+    session_changed = synthesized
     orig_prompt = (extra_metadata or {}).get("original_task_prompt") or _extract_first_task_prompt(
         session
     )
@@ -692,8 +784,11 @@ def install_sealed_history_hook() -> None:
             # 2. Checkpoint run's user prompt and final assistant response
             # Only include the checkpoint run's own turn when it completed (or was sealed,
             # which flips its status to completed above). Skip synthetic [Context Checkpoint]
-            # messages that may sit at the front of cp_run.messages.
-            if getattr(cp_run, "status", None) == RunStatus.completed:
+            # messages that may sit at the front of cp_run.messages, and skip cp_run's
+            # turn altogether when the checkpoint is an archival task-boundary snapshot
+            # created after cp_run finished.
+            is_task_boundary = isinstance(cp_meta, dict) and cp_meta.get("mode") == "task_boundary"
+            if not is_task_boundary and getattr(cp_run, "status", None) == RunStatus.completed:
                 cp_run_msgs = getattr(cp_run, "messages", None) or []
                 user_msg = next(
                     (

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.20
+
+### Added
+
+- **Opt-in Live Interjection & Multi-Task Queue Add-on (`agno_harness.interjection`)**:
+  - `InterjectionAddon`, `InterjectionConfig`, and `InterjectionClassifier` supporting 7 mid-run intents (`reply_only`, `steer_active`, `queue_followup`, `queue_new_task`, `amend_queued`, `cancel_queued`, and `interrupt` with `stop_only` / `replace`), burst coalescing, HITL and low-confidence guardrails, and LLM-synthesized clean short titles (`task_summary` / `PendingSteer.summary`) for active steers, queued tasks, and amendments.
+  - `ProgressRegistry` and `ProgressTrackerModule` for safe, tool-boundary-checkpointed active run progress snapshots.
+  - Pluggable persistence via `InMemoryInterjectionStore` (default, zero DB schema impact) and opt-in `SQLAlchemyInterjectionStore` (`register_interjection_models`, excluded from default `_HARNESS_MODELS`), plus `PostRunFollowupSteering` and `SteeringAdapter`.
+  - AG-UI custom events (`interjection.received`, `interjection.reply`, `interjection.queue_updated`, `interjection.compacting`, `interjection.steer_applied`, `interjection.next_run`) and pre-new-task compression helper (`compress_before_new_task` in `agno_harness.runtime.compression`).
+- **Opt-in wiring across `RelayApp`, `LongRunManager`, and `make_agui_router`**:
+  - Optional `interjection: InterjectionAddon | InterjectionConfig | None = None` parameter on `RelayApp`, `LongRunManager`, and `make_agui_router` (existing agents with `interjection=None` remain unaffected), plus REST endpoints for queue inspection, promote, cancel, and resume.
+- **Sealed history preservation (`agno_harness.runtime.closure`)**:
+  - Preserves interjection history cleanly across sealed session runs and continuation prompts.
+
+### Changed
+
+- Bump package version to `0.3.20` (`pyproject.toml`, `src/agno_harness/__init__.py`, `uv.lock`).
+
 ## 0.3.19
 
 ### Added

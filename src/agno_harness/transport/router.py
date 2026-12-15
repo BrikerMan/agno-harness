@@ -44,10 +44,11 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from enum import Enum
 from typing import Any
 
-from ag_ui.core import RunAgentInput
+from ag_ui.core import RunAgentInput, UserMessage
 from ag_ui.encoder import EventEncoder
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
 
 from ..api_paths import DEBUG_PATH, HEALTH_PATH, RUNS_PATH, THREADS_PATH
 from ..channels.web import WEB_AGUI_PATH
@@ -87,6 +88,16 @@ logger = logging.getLogger(__name__)
 UserIdResolver = Callable[[Request], str | None]
 
 
+_TASK_ID_RE = re.compile(r"^qt_[a-f0-9]{6,16}$")
+
+
+class _InterjectBody(BaseModel):
+    text: str = Field(..., min_length=1, max_length=16000)
+    attachments: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    clientMessageId: str | None = Field(default=None, max_length=128)
+    origin: str = Field(default="web", max_length=32)
+
+
 class ConfigurationError(ValueError):
     """Raised when server, relay app, or router configuration is invalid."""
 
@@ -102,6 +113,7 @@ def make_agui_router(
     long_runs: LongRunManager | None = None,
     include_health: bool = False,
     versioned: bool = True,
+    interjection: Any | None = None,
 ) -> APIRouter:
     """Build the router for one runtime.
 
@@ -325,6 +337,179 @@ def make_agui_router(
                 return _not_found()
             return {"aborted": aborted}
 
+    resolved_interjection = (
+        interjection if interjection is not None else getattr(long_runs, "interjection", None)
+    )
+
+    if resolved_interjection is not None:
+
+        async def _verify_owned_thread(thread_id: str, user_id: str | None) -> bool:
+            thread = await runtime.threads.get_thread(thread_id, user_id=user_id)
+            if thread is not None:
+                return True
+            if long_runs is not None:
+                with contextlib.suppress(Exception):
+                    active = await long_runs.list_active(thread_id, user_id=user_id)
+                    if active:
+                        return True
+            return False
+
+        def _validate_task_id(task_id: str) -> None:
+            if not _TASK_ID_RE.fullmatch(task_id):
+                raise HTTPException(status_code=400, detail="Invalid task_id format")
+
+        @router.post(f"{threads_path}/{{thread_id}}/interject", name="interject_thread")
+        async def interject_thread(
+            request: Request,
+            thread_id: str,
+            body: _InterjectBody,
+        ) -> Any:
+            from ..interjection.types import AttachmentRef, InterjectionInput
+
+            user_id = _user(request)
+            if not await _verify_owned_thread(thread_id, user_id):
+                return JSONResponse(status_code=404, content={"error": "thread not found"})
+
+            att_refs = [AttachmentRef.from_dict(a) for a in body.attachments if isinstance(a, dict)]
+            incoming = InterjectionInput(
+                text=body.text,
+                attachments=att_refs,
+                origin=body.origin,
+                client_message_id=body.clientMessageId,
+                user_id=user_id,
+            )
+            res = await resolved_interjection.handle_interjection(
+                thread_id,
+                incoming,
+                runtime=runtime,
+                burst_window_ms=0,
+            )
+            started_run_id: str | None = None
+            if res.bypassed_idle and long_runs is not None:
+                merged_text = res.coalesced_input.text if res.coalesced_input else body.text
+                rec = await long_runs.start(
+                    RunAgentInput(
+                        thread_id=thread_id,
+                        run_id="",
+                        state={},
+                        messages=[
+                            UserMessage(
+                                id=body.clientMessageId or f"u-{int(time.time() * 1000)}",
+                                role="user",
+                                content=merged_text,
+                            )
+                        ],
+                        tools=[],
+                        context=[],
+                        forwarded_props=None,
+                    ),
+                    user_id=user_id,
+                )
+                started_run_id = rec.run_id
+            elif res.needs_kickstart and long_runs is not None:
+                nxt = await resolved_interjection.store.pop_next_queued_task(thread_id)
+                if nxt is not None:
+                    rec = await long_runs.start(
+                        RunAgentInput(
+                            thread_id=thread_id,
+                            run_id="",
+                            state={},
+                            messages=[
+                                UserMessage(
+                                    id=f"u-{nxt.id}",
+                                    role="user",
+                                    content=nxt.composed_prompt(),
+                                )
+                            ],
+                            tools=[],
+                            context=[],
+                            forwarded_props={"interjection_task_id": nxt.id},
+                        ),
+                        user_id=user_id,
+                    )
+                    started_run_id = rec.run_id
+            return {
+                "ok": True,
+                "id": res.id,
+                "intent": res.decision.intent.value,
+                "reply": res.decision.reply,
+                "targetTaskId": res.decision.target_task_id,
+                "bypassedIdle": res.bypassed_idle,
+                "needsKickstart": res.needs_kickstart,
+                "startedRunId": started_run_id,
+                "queue": res.queue_snapshot,
+            }
+
+        @router.get(f"{threads_path}/{{thread_id}}/queue", name="get_thread_queue")
+        async def get_thread_queue(request: Request, thread_id: str) -> Any:
+            user_id = _user(request)
+            if not await _verify_owned_thread(thread_id, user_id):
+                return JSONResponse(status_code=404, content={"error": "thread not found"})
+            return await resolved_interjection.build_queue_snapshot(thread_id)
+
+        @router.post(f"{threads_path}/{{thread_id}}/queue/resume", name="resume_thread_queue")
+        async def resume_thread_queue(request: Request, thread_id: str) -> Any:
+            user_id = _user(request)
+            if not await _verify_owned_thread(thread_id, user_id):
+                return JSONResponse(status_code=404, content={"error": "thread not found"})
+            snap = await resolved_interjection.resume_paused_queue(thread_id)
+            started_run_id: str | None = None
+            if long_runs is not None and not resolved_interjection.is_active(thread_id):
+                nxt = await resolved_interjection.store.pop_next_queued_task(thread_id)
+                if nxt is not None:
+                    rec = await long_runs.start(
+                        RunAgentInput(
+                            thread_id=thread_id,
+                            run_id="",
+                            state={},
+                            messages=[
+                                UserMessage(
+                                    id=f"u-{nxt.id}",
+                                    role="user",
+                                    content=nxt.composed_prompt(),
+                                )
+                            ],
+                            tools=[],
+                            context=[],
+                            forwarded_props={"interjection_task_id": nxt.id},
+                        ),
+                        user_id=user_id,
+                    )
+                    started_run_id = rec.run_id
+                    snap = await resolved_interjection.build_queue_snapshot(thread_id)
+            return {"ok": True, "startedRunId": started_run_id, "queue": snap}
+
+        @router.delete(f"{threads_path}/{{thread_id}}/queue", name="clear_thread_queue")
+        async def clear_thread_queue(request: Request, thread_id: str) -> Any:
+            user_id = _user(request)
+            if not await _verify_owned_thread(thread_id, user_id):
+                return JSONResponse(status_code=404, content={"error": "thread not found"})
+            await resolved_interjection.clear_session_queue(thread_id)
+            return {"ok": True}
+
+        @router.delete(f"{threads_path}/{{thread_id}}/queue/{{task_id}}", name="cancel_queued_task")
+        async def cancel_queued_task(request: Request, thread_id: str, task_id: str) -> Any:
+            user_id = _user(request)
+            if not await _verify_owned_thread(thread_id, user_id):
+                return JSONResponse(status_code=404, content={"error": "thread not found"})
+            _validate_task_id(task_id)
+            ok, snap = await resolved_interjection.cancel_queued_task(thread_id, task_id)
+            if not ok:
+                return JSONResponse(status_code=404, content={"error": "queued task not found"})
+            return {"ok": True, "queue": snap}
+
+        @router.post(
+            f"{threads_path}/{{thread_id}}/queue/{{task_id}}/prioritize",
+            name="prioritize_queued_task",
+        )
+        async def prioritize_queued_task(request: Request, thread_id: str, task_id: str) -> Any:
+            user_id = _user(request)
+            if not await _verify_owned_thread(thread_id, user_id):
+                return JSONResponse(status_code=404, content={"error": "thread not found"})
+            _validate_task_id(task_id)
+            snap = await resolved_interjection.promote_queued_task(thread_id, task_id)
+            return {"ok": True, "queue": snap}
+
     if expose_debug_routes:
 
         @router.get(f"{debug_path}/chunks", name="debug_chunks")
@@ -541,6 +726,7 @@ def make_relay_router(
     long_runs: LongRunManager | None = None,
     include_health: bool = True,
     versioned: bool = True,
+    interjection: Any | None = None,
 ) -> APIRouter:
     """Build a unified FastAPI APIRouter for an existing enterprise FastAPI host.
 
@@ -578,6 +764,11 @@ def make_relay_router(
                 "resumeMode": _resume_mode(runtime, long_runs).value,
             }
 
+    resolved_ij = (
+        interjection
+        or getattr(relay_or_runtime, "interjection", None)
+        or getattr(long_runs, "interjection", None)
+    )
     agui_router = make_agui_router(
         runtime=runtime,
         resolve_user_id=resolve_user_id,
@@ -585,6 +776,7 @@ def make_relay_router(
         expose_debug_routes=expose_debug_routes,
         long_runs=long_runs,
         versioned=versioned,
+        interjection=resolved_ij,
     )
     router.include_router(agui_router)
 

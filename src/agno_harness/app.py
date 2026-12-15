@@ -24,7 +24,7 @@ from .core.attachment import AttachmentProcessor, InboundAttachment
 from .core.channel import ChannelEvent, OutboundMessage
 from .core.chimein import ChimeInPolicy
 from .core.streamui.schema import CardCatalog
-from .runtime.closure import strip_stream_ui
+from .runtime.closure import seal_session_run, strip_stream_ui
 from .runtime.runtime import AgentRuntime
 from .sessions.manager import SessionKeyResolver, SessionManager, SQLAlchemySessionStore
 from .sessions.models import ConversationKey
@@ -151,6 +151,7 @@ class RelayApp:
         dedup_ttl_seconds: float = 300.0,
         action_handlers: Mapping[str, ActionHandler] | None = None,
         keep_interim_text: bool = False,
+        interjection: Any | None = None,
     ) -> None:
         if not isinstance(runtime, AgentRuntime):
             raise TypeError(
@@ -200,6 +201,9 @@ class RelayApp:
         self._action_handlers: dict[str, ActionHandler] = dict(action_handlers or {})
         self._tasks: list[asyncio.Task[None]] = []
         self._running = False
+        self.interjection = interjection
+        if self.interjection is not None:
+            self.interjection.attach_runtime(self.runtime)
 
     def add_channel(
         self, channel: BaseChannel, stream_mode: StreamMode | None = None
@@ -535,6 +539,18 @@ class RelayApp:
             r"^(?:<at[^>]*>.*?</at>\s*|@\S+\s*)+", "", text, flags=re.IGNORECASE
         ).strip()
         if cmd_text.lower() in ("/reset", "/new", "/clear"):
+            if self.interjection is not None:
+                s_key = self.session_manager.resolver(key)
+                existing_rec = await self.session_manager.store.get(s_key)
+                if existing_rec is not None:
+                    active_run = self.interjection.active_run_for(existing_rec.agno_session_id)
+                    if active_run is not None and active_run.cancel_fn is not None:
+                        with contextlib.suppress(Exception):
+                            await active_run.cancel_fn()
+                        if active_run.wait_done_fn is not None:
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait_for(active_run.wait_done_fn(), timeout=3.0)
+                    await self.interjection.clear_session_queue(existing_rec.agno_session_id)
             await self.session_manager.close_session(key, reason="user_command")
             outbound = OutboundMessage(
                 text="Conversation context has been cleared. Starting fresh!"
@@ -551,6 +567,24 @@ class RelayApp:
                 await sink.record_inbound(event, session_id)
             except Exception as exc:
                 log.warning(f"Error in sink record_inbound: {exc}")
+
+        if self.interjection is not None and self.interjection.is_active(session_id):
+            return await self._handle_interjection_event(
+                channel=channel,
+                event=event,
+                key=key,
+                session_id=session_id,
+                text=text,
+            )
+
+        if self.interjection is not None:
+            return await self._execute_with_interjection_loop(
+                channel=channel,
+                event=event,
+                key=key,
+                session_id=session_id,
+                text=text,
+            )
 
         # 6. Instant Reaction ACK & Typing indicator (safe execution)
         ack_token = None
@@ -729,6 +763,317 @@ class RelayApp:
             return True
         mode = self.channels.get(channel.name, (channel, self.default_stream_mode))[1]
         return mode is not StreamMode.FINAL
+
+    async def _download_event_attachments(
+        self, channel: BaseChannel, event: ChannelEvent
+    ) -> list[Any]:
+        from .interjection.types import AttachmentRef
+
+        refs: list[AttachmentRef] = []
+        for attachment in event.attachments:
+            if attachment.data is None:
+                try:
+                    attachment.data = await channel.fetch_attachment(event, attachment)
+                except Exception as exc:
+                    log.warning(f"Error downloading attachment {attachment.id}: {exc}")
+            refs.append(
+                AttachmentRef(
+                    id=attachment.id or str(uuid4()),
+                    name=attachment.name or "file",
+                    content_type=attachment.content_type,
+                    size=len(attachment.data) if attachment.data else attachment.size,
+                    uri=attachment.url,
+                )
+            )
+        return refs
+
+    async def _handle_interjection_event(
+        self,
+        *,
+        channel: BaseChannel,
+        event: ChannelEvent,
+        key: ConversationKey,
+        session_id: str,
+        text: str,
+    ) -> OutboundMessage | None:
+        from .interjection.types import InterjectionInput
+
+        assert self.interjection is not None
+        ack_token = None
+        with contextlib.suppress(Exception):
+            ack_token = await channel.ack(event)
+
+        try:
+            att_refs = await self._download_event_attachments(channel, event)
+            res = await self.interjection.handle_interjection(
+                session_id,
+                InterjectionInput(
+                    text=text,
+                    attachments=att_refs,
+                    origin=channel.name,
+                    client_message_id=event.event_id,
+                    user_id=key.sender_id,
+                ),
+                runtime=self.runtime,
+            )
+            if res.decision.reply:
+                quick_msg = OutboundMessage(
+                    text=res.decision.reply,
+                    quote_sender=event.sender_name or "Question",
+                    quote_text=event.text or None,
+                )
+                async with self.interjection.send_lock_for(session_id):
+                    await channel.send(key, quick_msg)
+            with contextlib.suppress(Exception):
+                await channel.settle(key, ack_token, emoji="✅")
+
+            if res.bypassed_idle:
+                merged_text = res.coalesced_input.text if res.coalesced_input else text
+                return await self._execute_with_interjection_loop(
+                    channel=channel,
+                    event=event,
+                    key=key,
+                    session_id=session_id,
+                    text=merged_text,
+                )
+            if res.needs_kickstart:
+                nxt = await self.interjection.store.pop_next_queued_task(session_id)
+                if nxt is not None:
+                    return await self._execute_with_interjection_loop(
+                        channel=channel,
+                        event=event,
+                        key=key,
+                        session_id=session_id,
+                        text=nxt.composed_prompt(),
+                        initial_task_id=nxt.id,
+                    )
+            return OutboundMessage(text=res.decision.reply)
+        except Exception as exc:
+            log.exception(f"Unhandled error in interjection for {key}: {exc}")
+            with contextlib.suppress(Exception):
+                await channel.settle(key, ack_token, emoji="❌")
+            return OutboundMessage(text="")
+
+    async def _execute_with_interjection_loop(
+        self,
+        *,
+        channel: BaseChannel,
+        event: ChannelEvent,
+        key: ConversationKey,
+        session_id: str,
+        text: str,
+        initial_task_id: str | None = None,
+    ) -> OutboundMessage | None:
+        from .interjection.compression import compress_before_new_task
+
+        assert self.interjection is not None
+        cur_prompt = text
+        cur_task_id = initial_task_id
+        last_outbound: OutboundMessage | None = None
+        first_turn = True
+
+        while True:
+            last_outbound, plan = await self._run_one_interjection_turn(
+                channel=channel,
+                event=event,
+                key=key,
+                session_id=session_id,
+                prompt=cur_prompt,
+                task_id=cur_task_id,
+                first_turn=first_turn,
+                previous_outbound=last_outbound,
+            )
+            if plan is None:
+                break
+            if plan.requires_compression:
+                target_db = self.runtime.db or getattr(self.runtime.agent, "db", None)
+                await compress_before_new_task(
+                    target_db,
+                    session_id,
+                    model=self.interjection.resolve_model(self.runtime),
+                    task_id=plan.task_id or "qt_next",
+                    min_tokens=self.interjection.config.pre_new_task_compress_min_tokens,
+                    min_tools=self.interjection.config.pre_new_task_compress_min_tools,
+                )
+            cur_prompt = plan.prompt
+            cur_task_id = plan.task_id
+            first_turn = False
+
+        return last_outbound
+
+    async def _run_one_interjection_turn(
+        self,
+        *,
+        channel: BaseChannel,
+        event: ChannelEvent,
+        key: ConversationKey,
+        session_id: str,
+        prompt: str,
+        task_id: str | None,
+        first_turn: bool,
+        previous_outbound: OutboundMessage | None,
+    ) -> tuple[OutboundMessage | None, Any]:
+        assert self.interjection is not None
+        ack_token = None
+        with contextlib.suppress(Exception):
+            ack_token = await channel.ack(event) if first_turn else None
+        with contextlib.suppress(Exception):
+            await channel.typing(key, True)
+
+        origin_token = bind_origin(channel.name, key)
+        run_id = str(uuid4())
+        had_error = False
+        collector: MessageCollector | None = None
+        last_outbound = previous_outbound
+        try:
+            meta = cast(
+                dict[str, Any],
+                {
+                    "platform": channel.name,
+                    "chat_id": key.chat_id,
+                    "thread_id": key.thread_id,
+                    "sender_id": key.sender_id,
+                    "tenant_id": key.tenant_id,
+                    "sender_name": event.sender_name,
+                    "sent_at": event.created_at.isoformat() if event.created_at else None,
+                    "is_direct_message": key.is_direct_message,
+                },
+            )
+            context_items: list[Any] = []
+            if first_turn and event.attachments:
+                await self._download_event_attachments(channel, event)
+                if self.attachment_processor is not None:
+                    try:
+                        att_ctx = await self.attachment_processor.process(event.attachments, event)
+                        if att_ctx:
+                            context_items.append(
+                                {"description": "Attached documents", "value": att_ctx}
+                            )
+                            meta["attachments_text"] = att_ctx
+                    except Exception as exc:
+                        log.warning(f"Error in attachment_processor: {exc}")
+
+            collector = MessageCollector(
+                platform=channel.name,
+                catalog=self.card_catalog,
+                session_id=session_id,
+                meta=meta,
+                keep_interim_text=self._keeps_interim_text(channel),
+            )
+            run_input = RunAgentInput(
+                thread_id=session_id,
+                run_id=run_id,
+                state={},
+                messages=[
+                    UserMessage(
+                        id=str(uuid4()),
+                        role="user",
+                        content=(
+                            _user_content(prompt, event.attachments) if first_turn else prompt
+                        ),
+                    )
+                ],
+                tools=[],
+                context=context_items,
+                forwarded_props=None,
+            )
+
+            async def _drive() -> None:
+                assert collector is not None
+                await self._drain_runtime_stream(
+                    channel=channel,
+                    key=key,
+                    collector=collector,
+                    events=self.runtime.stream_events(
+                        run_input, user_id=key.sender_id, metadata=meta
+                    ),
+                    message_id=run_input.run_id,
+                )
+
+            stream_task = asyncio.create_task(_drive(), name=f"relay-run-{run_id}")
+
+            async def _cancel_task() -> None:
+                if not stream_task.done():
+                    stream_task.cancel()
+
+            async def _wait_task() -> None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(stream_task)
+
+            await self.interjection.register_active_run(
+                session_id,
+                run_id,
+                prompt,
+                task_id=task_id,
+                cancel_fn=_cancel_task,
+                wait_done_fn=_wait_task,
+            )
+            await stream_task
+            outbound = collector.finalize()
+            if not outbound.quote_text and first_turn and event.text:
+                outbound.quote_text = event.text
+                outbound.quote_sender = event.sender_name or "Question"
+            ack_emoji = "✅"
+            if not outbound.text and not outbound.cards:
+                if collector.run_error:
+                    outbound.text = (
+                        "Sorry, something went wrong while handling your request. Please try again."
+                    )
+                    ack_emoji = "❌"
+                    had_error = True
+                else:
+                    outbound.text = (
+                        "I completed the request, but have no additional text to display."
+                    )
+            async with self.interjection.send_lock_for(session_id):
+                await channel.send(key, outbound)
+            with contextlib.suppress(Exception):
+                await channel.settle(key, ack_token, emoji=ack_emoji)
+            for sink in self.sinks:
+                with contextlib.suppress(Exception):
+                    await sink.record_outbound(key, outbound, session_id)
+            last_outbound = outbound
+        except asyncio.CancelledError:
+            cur_task_obj = asyncio.current_task()
+            if cur_task_obj is not None and cur_task_obj.cancelling() > 0:
+                raise
+            had_error = True
+            partial = "".join(collector.text_chunks) if collector is not None else None
+            target_db = self.runtime.db or getattr(self.runtime.agent, "db", None)
+            if target_db is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(
+                        seal_session_run(
+                            target_db,
+                            session_id=session_id,
+                            run_id=run_id,
+                            reason="Interrupted by user",
+                            partial_content=partial or None,
+                        )
+                    )
+            with contextlib.suppress(Exception):
+                await channel.settle(key, ack_token, emoji="🛑")
+            last_outbound = last_outbound or OutboundMessage(text="")
+        except Exception as exc:
+            had_error = True
+            log.exception(f"Unhandled error while executing turn for {key}: {exc}")
+            with contextlib.suppress(Exception):
+                await channel.settle(key, ack_token, emoji="❌")
+            err_msg = OutboundMessage(
+                text="Sorry, something went wrong while handling your request. Please try again.",
+            )
+            async with self.interjection.send_lock_for(session_id):
+                with contextlib.suppress(Exception):
+                    await channel.send(key, err_msg)
+            last_outbound = err_msg
+        finally:
+            reset_origin(origin_token)
+            with contextlib.suppress(Exception):
+                await channel.typing(key, False)
+            plan = await self.interjection.finish_active_run_and_pop_next(
+                session_id, run_id, error=had_error
+            )
+        return last_outbound, plan
 
     async def _drain_runtime_stream(
         self,

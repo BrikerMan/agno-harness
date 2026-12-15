@@ -93,6 +93,7 @@ class LongRunManager:
         log: RunEventLog | None = None,
         stream: RunEventStream | None = None,
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
+        interjection: Any | None = None,
     ) -> None:
         log = log if log is not None else runtime.stores.event_log
         if log is None:
@@ -112,7 +113,18 @@ class LongRunManager:
         self.stream = stream
         self.heartbeat_interval = heartbeat_interval
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._append_locks: dict[str, asyncio.Lock] = {}
         self._local = _LocalFanout()
+        self.interjection = interjection
+        if self.interjection is not None:
+            self.interjection.attach_runtime(self.runtime)
+
+    def _append_lock(self, run_id: str) -> asyncio.Lock:
+        lock = self._append_locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._append_locks[run_id] = lock
+        return lock
 
     @property
     def can_follow_live(self) -> bool:
@@ -156,6 +168,78 @@ class LongRunManager:
 
         resume = detect_resume(run_input)
         prompt = extract_resume_input(resume) if resume else last_user_text(run_input.messages)
+        if (
+            self.interjection is not None
+            and resume is None
+            and self.interjection.is_active(thread_id)
+        ):
+            from ..interjection.types import InterjectionInput
+
+            active = self.interjection.active_run_for(thread_id)
+            if active is not None:
+                active_rec = await self.log.get_run(active.run_id)
+                if active_rec is not None:
+                    _require_owner(active_rec, user_id)
+            client_msg_id = None
+            if run_input.messages:
+                client_msg_id = getattr(run_input.messages[-1], "id", None)
+            if isinstance(run_input.forwarded_props, dict):
+                client_msg_id = run_input.forwarded_props.get("clientMessageId") or client_msg_id
+            res = await self.interjection.handle_interjection(
+                thread_id,
+                InterjectionInput(
+                    text=prompt,
+                    origin="web",
+                    client_message_id=client_msg_id,
+                    user_id=user_id,
+                ),
+                runtime=self.runtime,
+                burst_window_ms=0,
+            )
+            if not res.bypassed_idle and not res.needs_kickstart:
+                active_rid = active.run_id if active is not None else run_id
+                active_rec = await self.log.get_run(active_rid)
+                if active_rec is not None:
+                    run_input.run_id = active_rec.run_id
+                    return active_rec
+            if res.needs_kickstart:
+                nxt = await self.interjection.store.pop_next_queued_task(thread_id)
+                if nxt is not None:
+                    from ag_ui.core import UserMessage
+
+                    next_prompt = nxt.composed_prompt()
+                    props = (
+                        dict(run_input.forwarded_props or {})
+                        if isinstance(run_input.forwarded_props, dict)
+                        else {}
+                    )
+                    props["interjection_task_id"] = nxt.id
+                    run_input = RunAgentInput(
+                        thread_id=thread_id,
+                        run_id=_new_id("run"),
+                        state=run_input.state,
+                        messages=[UserMessage(id=_new_id("u"), role="user", content=next_prompt)],
+                        tools=run_input.tools,
+                        context=run_input.context,
+                        forwarded_props=props,
+                    )
+                    prompt = next_prompt
+
+        return await self._launch_detached_run(run_input, user_id=user_id, prompt=prompt)
+
+    async def _launch_detached_run(
+        self,
+        run_input: RunAgentInput,
+        *,
+        user_id: str | None,
+        prompt: str | None = None,
+    ) -> RunRecord:
+        run_id = run_input.run_id
+        thread_id = run_input.thread_id
+        if prompt is None:
+            resume = detect_resume(run_input)
+            prompt = extract_resume_input(resume) if resume else last_user_text(run_input.messages)
+
         record = await self.log.start_run(
             run_id, thread_id, user_id=user_id, **({"input": prompt} if prompt else {})
         )
@@ -176,14 +260,59 @@ class LongRunManager:
 
     async def _pump(self, run_input: RunAgentInput, user_id: str | None) -> None:
         run_id = run_input.run_id
+        thread_id = run_input.thread_id
         status = RunStatus.FINISHED
         error: str | None = None
         beat = _Heartbeat(self.log, run_id, self.heartbeat_interval)
         beat_task = asyncio.create_task(beat.run(), name=f"agui-beat-{run_id}")
+        partial_chunks: list[str] = []
+
+        async def _emit_to_run(ev: BaseEvent) -> None:
+            await self._append(run_id, ev)
+            if ev.type is EventType.CUSTOM:
+                custom_store = getattr(self.runtime.stores, "custom_events", None)
+                if custom_store is not None:
+                    with contextlib.suppress(Exception):
+                        await custom_store.save(
+                            thread_id=thread_id,
+                            run_id=run_id,
+                            name=getattr(ev, "name", "") or "",
+                            value=getattr(ev, "value", None),
+                        )
+
+        if self.interjection is not None:
+            resume = detect_resume(run_input)
+            prompt = extract_resume_input(resume) if resume else last_user_text(run_input.messages)
+            props = run_input.forwarded_props if isinstance(run_input.forwarded_props, dict) else {}
+
+            async def _cancel_this_run() -> None:
+                task = self._tasks.get(run_id)
+                if task is not None and not task.done():
+                    task.cancel()
+
+            async def _wait_this_run() -> None:
+                task = self._tasks.get(run_id)
+                if task is not None:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.shield(task)
+
+            await self.interjection.register_active_run(
+                thread_id,
+                run_id,
+                prompt,
+                task_id=props.get("interjection_task_id"),
+                cancel_fn=_cancel_this_run,
+                wait_done_fn=_wait_this_run,
+                emit_event_fn=_emit_to_run,
+            )
 
         try:
             async for event in self.runtime.stream_events(run_input, user_id=user_id):
                 await self._append(run_id, event)
+                if event.type is EventType.TEXT_MESSAGE_CONTENT:
+                    delta = getattr(event, "delta", None)
+                    if isinstance(delta, str):
+                        partial_chunks.append(delta)
                 # The status follows the frames rather than the exceptions. The
                 # runtime already turns a failed agent into a RUN_ERROR frame
                 # instead of raising, so reading it here is what keeps the
@@ -212,6 +341,20 @@ class LongRunManager:
                     value={"reason": "user_aborted"},
                 )
                 await asyncio.shield(self._append(run_id, cancel_event))
+            if self.interjection is not None:
+                target_db = self.runtime.db or getattr(self.runtime.agent, "db", None)
+                if target_db is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(
+                            seal_session_run(
+                                target_db,
+                                session_id=thread_id,
+                                run_id=run_id,
+                                reason="Aborted by user",
+                                is_error=False,
+                                partial_content="".join(partial_chunks) or None,
+                            )
+                        )
             raise
         except Exception as exc:  # noqa: BLE001 - the run's failure is data, not a crash
             logger.exception("detached run %s failed", run_id)
@@ -223,11 +366,8 @@ class LongRunManager:
                 await beat_task
             with contextlib.suppress(Exception):
                 await self.log.set_status(run_id, status, **({"error": error} if error else {}))
-            with contextlib.suppress(Exception):
-                await self._archive_run(run_id)
             if getattr(self.runtime.stores, "threads", None) is not None:
                 with contextlib.suppress(Exception):
-                    thread_id = run_input.thread_id
                     if status == RunStatus.PAUSED:
                         await self.runtime.stores.threads.set_paused(
                             thread_id, is_paused=True, run_id=run_id
@@ -244,23 +384,87 @@ class LongRunManager:
                         await self.runtime.stores.threads.set_finished(
                             thread_id, is_error=False, run_id=run_id
                         )
+            if self.interjection is not None:
+                try:
+                    from ag_ui.core import UserMessage
+
+                    from ..interjection.compression import compress_before_new_task
+                    from ..interjection.types import build_next_run_event
+
+                    had_error = status in (RunStatus.ERROR, RunStatus.ABORTED)
+                    is_paused = status == RunStatus.PAUSED
+                    plan = await self.interjection.finish_active_run_and_pop_next(
+                        thread_id,
+                        run_id,
+                        error=had_error,
+                        paused=is_paused,
+                        emit_event_fn=_emit_to_run,
+                    )
+                    if plan is not None:
+                        if plan.requires_compression:
+                            target_db = self.runtime.db or getattr(self.runtime.agent, "db", None)
+                            await compress_before_new_task(
+                                target_db,
+                                thread_id,
+                                model=self.interjection.resolve_model(self.runtime),
+                                task_id=plan.task_id or "qt_next",
+                                min_tokens=self.interjection.config.pre_new_task_compress_min_tokens,
+                                min_tools=self.interjection.config.pre_new_task_compress_min_tools,
+                                emit_event_fn=_emit_to_run,
+                            )
+                        next_run_id = _new_id("run")
+                        next_props = (
+                            {"interjection_task_id": plan.task_id} if plan.task_id else None
+                        )
+                        next_input = RunAgentInput(
+                            thread_id=thread_id,
+                            run_id=next_run_id,
+                            state={},
+                            messages=[
+                                UserMessage(id=_new_id("u"), role="user", content=plan.prompt)
+                            ],
+                            tools=[],
+                            context=[],
+                            forwarded_props=next_props,
+                        )
+                        with contextlib.suppress(Exception):
+                            await _emit_to_run(
+                                build_next_run_event(
+                                    session_id=thread_id,
+                                    previous_run_id=run_id,
+                                    next_run_id=next_run_id,
+                                    task_id=plan.task_id,
+                                    summary=plan.summary,
+                                )
+                            )
+                        await self._launch_detached_run(
+                            next_input, user_id=user_id, prompt=plan.prompt
+                        )
+                except Exception:
+                    logger.warning(
+                        "interjection post-run hook failed for run %s", run_id, exc_info=True
+                    )
+            with contextlib.suppress(Exception):
+                await self._archive_run(run_id)
             # After the status, so a follower that wakes on the close reads the
             # finished record rather than a stale "running" one.
             self._local.close(run_id)
+            self._append_locks.pop(run_id, None)
 
     async def _append(self, run_id: str, event: BaseEvent) -> None:
         payload = _to_frame_event(event)
         offset = ""
-        try:
-            offset = await self.log.append(run_id, [payload])
-        except Exception:  # noqa: BLE001 - fail open, see the module docstring
-            logger.warning("could not record a frame for run %s", run_id, exc_info=True)
-            with contextlib.suppress(Exception):
-                await self.log.set_status(run_id, RunStatus.RUNNING, unrecordable=True)
-        # Published either way: whoever is watching should keep seeing the run
-        # even when the recording of it is broken. Their cursor stops advancing,
-        # which is the honest consequence — there is nothing to come back to.
-        self._local.publish(run_id, Frame(offset=offset, event=payload))
+        async with self._append_lock(run_id):
+            try:
+                offset = await self.log.append(run_id, [payload])
+            except Exception:  # noqa: BLE001 - fail open, see the module docstring
+                logger.warning("could not record a frame for run %s", run_id, exc_info=True)
+                with contextlib.suppress(Exception):
+                    await self.log.set_status(run_id, RunStatus.RUNNING, unrecordable=True)
+            # Published either way: whoever is watching should keep seeing the run
+            # even when the recording of it is broken. Their cursor stops advancing,
+            # which is the honest consequence — there is nothing to come back to.
+            self._local.publish(run_id, Frame(offset=offset, event=payload))
 
     async def _archive_run(self, run_id: str) -> None:
         """Fold the hot log into the durable archive once the run has settled.
@@ -271,11 +475,12 @@ class LongRunManager:
         archive = self.runtime.stores.history_archive
         if archive is None:
             return
-        record = await self.log.get_run(run_id)
-        if record is None:
-            return
-        events = coalesce_events([frame.event for frame in await self.log.read(run_id)])
-        await archive.save_run(record.thread_id, run_id, events, user_id=record.user_id)
+        async with self._append_lock(run_id):
+            record = await self.log.get_run(run_id)
+            if record is None:
+                return
+            events = coalesce_events([frame.event for frame in await self.log.read(run_id)])
+            await archive.save_run(record.thread_id, run_id, events, user_id=record.user_id)
 
     # ── attaching ─────────────────────────────────────────────────────────
 

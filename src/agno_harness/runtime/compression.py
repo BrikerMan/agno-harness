@@ -85,6 +85,7 @@ Rules:
 - Start directly with '# CONTEXT CHECKPOINT'.
 """
 
+
 def reorganize_messages_with_checkpoint(
     messages: list[Message],
     checkpoint_text: str,
@@ -240,7 +241,12 @@ class SmartCompressionManager(CompressionManager):
             logger.info("%s", formatted)
 
     def _resolve_context_window(self, model: Any = None) -> int | None:
-        for candidate in (self.context_window, _read_model_context_window(model), _read_model_context_window(self._runtime_model), _read_model_context_window(self.model)):
+        for candidate in (
+            self.context_window,
+            _read_model_context_window(model),
+            _read_model_context_window(self._runtime_model),
+            _read_model_context_window(self.model),
+        ):
             val = _positive_int(candidate)
             if val is not None:
                 return val
@@ -449,6 +455,8 @@ class SmartCompressionManager(CompressionManager):
         self,
         messages: list[Message],
         run_metrics: RunMetrics | None = None,
+        *,
+        model: Any | None = None,
     ) -> None:
         """In-Context Checkpoint compression.
 
@@ -486,7 +494,11 @@ class SmartCompressionManager(CompressionManager):
                     orig_msg_count,
                 )
 
-            active_model = self.model if self.model is not None else self._runtime_model
+            active_model = (
+                model
+                if model is not None
+                else (self.model if self.model is not None else self._runtime_model)
+            )
             model_instance = (
                 active_model if hasattr(active_model, "aresponse") else get_model(active_model)
             )
@@ -530,9 +542,15 @@ class SmartCompressionManager(CompressionManager):
                         "compression.pre_guard_tokens_trimmed", pre_guard["tokens_trimmed"]
                     )
 
-            checkpoint_request_messages = list(messages) + [
-                Message(role="user", content=prompt),
-            ]
+            checkpoint_request_messages = list(messages)
+            if (
+                checkpoint_request_messages
+                and getattr(checkpoint_request_messages[-1], "role", None) == "user"
+            ):
+                checkpoint_request_messages.append(
+                    Message(role="assistant", content="Understood. Continuing.")
+                )
+            checkpoint_request_messages.append(Message(role="user", content=prompt))
 
             t0 = time.perf_counter()
             with _scoped_checkpoint_model(model_instance, effective_cp_max_out) as cp_model:
