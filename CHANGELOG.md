@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.21
+
+### Added
+
+- **Lark `media` messages arrive as video attachments** (`channels/lark/channel.py`): a clip sent in chat now becomes an `InboundAttachment` with `id=file_key` (downloaded with `type=file`), `name=file_name`, `content_type="video/*"` and the raw content (cover `image_key`, `duration`) in `raw`; the text placeholder is `[视频: <file name>]`. A `file` message whose name has a video extension (`.mp4`, `.mov`, …) is tagged `video/*` too; other files keep `content_type=None`.
+- `InboundAttachment.is_video` (`core/attachment.py`).
+
 ## 0.3.20
 
 ### Added

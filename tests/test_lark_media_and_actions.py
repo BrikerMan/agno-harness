@@ -1,8 +1,9 @@
-"""Lark images reach the agent as media; card buttons become action events."""
+"""Lark images and clips reach the agent as media; card buttons become action events."""
 
 from __future__ import annotations
 
 import base64
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,19 @@ from agno_harness.runtime.replay import last_user_text
 from tests.conftest import FakeAgent, content, run_completed
 
 PNG = b"\x89PNG\r\n\x1a\nfake"
+
+
+def _im_message(msg_type: str, content: dict) -> SimpleNamespace:
+    """A ``P2ImMessageReceiveV1``-shaped payload for ``_handle_im_message``."""
+    message = SimpleNamespace(
+        chat_id="oc_1",
+        message_id="om_1",
+        chat_type="p2p",
+        message_type=msg_type,
+        content=json.dumps(content, ensure_ascii=False),
+    )
+    sender = SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_1"))
+    return SimpleNamespace(event=SimpleNamespace(message=message, sender=sender))
 
 
 def test_post_image_keys_plain_and_localized():
@@ -76,6 +90,55 @@ async def test_runtime_keeps_images_through_query_envelope():
     images = agent.last_kwargs["images"]
     assert images and len(images) == 1
     assert "QUJD" not in agent.last_kwargs["input"]
+
+
+@pytest.mark.asyncio
+async def test_media_message_becomes_video_attachment():
+    channel = LarkChannel(app_id="cli", app_secret="sec", use_websocket=False)
+    await channel.start()
+    channel._handle_im_message(
+        _im_message(
+            "media",
+            {
+                "file_key": "file_v3_1",
+                "image_key": "img_v3_1",
+                "file_name": "现场.mp4",
+                "duration": 14,
+            },
+        )
+    )
+    event = await channel._inbound_queue.get()
+    assert event.text == "[视频: 现场.mp4]"
+    assert event.key.is_direct_message is True
+    [att] = event.attachments
+    assert att.id == "file_v3_1"
+    assert att.name == "现场.mp4"
+    assert att.is_video and not att.is_image
+    assert att.content_type == "video/mp4"
+    assert att.raw["duration"] == 14
+    await channel.stop()
+
+
+@pytest.mark.asyncio
+async def test_file_message_is_video_only_by_extension():
+    channel = LarkChannel(app_id="cli", app_secret="sec", use_websocket=False)
+    await channel.start()
+    channel._handle_im_message(
+        _im_message("file", {"file_key": "file_v3_2", "file_name": "clip.MOV"})
+    )
+    clip = (await channel._inbound_queue.get()).attachments[0]
+    assert clip.is_video and clip.content_type == "video/quicktime"
+
+    channel._handle_im_message(
+        _im_message("file", {"file_key": "file_v3_3", "file_name": "手册.pdf"})
+    )
+    doc = (await channel._inbound_queue.get()).attachments[0]
+    assert not doc.is_video and doc.content_type is None
+
+    channel._handle_im_message(_im_message("media", {"file_key": "file_v3_4"}))
+    nameless = (await channel._inbound_queue.get()).attachments[0]
+    assert nameless.name == "file_v3_4.mp4" and nameless.is_video
+    await channel.stop()
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,28 @@ def _post_image_keys(content: dict[str, Any]) -> list[str]:
     return keys
 
 
+_VIDEO_CONTENT_TYPES = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".m4v": "video/x-m4v",
+    ".webm": "video/webm",
+    ".3gp": "video/3gpp",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+}
+
+
+def _video_content_type(name: str) -> str | None:
+    """MIME for a file name whose extension looks like a video, else ``None``.
+
+    A clip forwarded as a plain ``file`` message (``a.mp4``) should be treated as a video,
+    not as a generic attachment. Only video extensions are mapped: tagging ``file`` images
+    as ``image/*`` would make ``fetch_attachment`` download them with the wrong resource type.
+    """
+    _, _, ext = name.lower().rpartition(".")
+    return _VIDEO_CONTENT_TYPES.get(f".{ext}") if ext else None
+
+
 def _card_response() -> Any:
     if not _LARK_AVAILABLE:
         return None
@@ -159,6 +181,21 @@ class LarkChannel(BaseChannel):
                     InboundAttachment(
                         id=file_key,
                         name=file_name,
+                        content_type=_video_content_type(file_name),
+                        raw=content_dict,
+                    )
+                )
+            elif msg_type == "media":
+                # A clip sent straight from the chat: ``file_key`` downloads with type=file,
+                # ``image_key`` is only the cover thumbnail and ``duration`` (seconds) a hint.
+                file_key = content_dict.get("file_key", "")
+                file_name = content_dict.get("file_name") or f"{file_key}.mp4"
+                text = f"[视频: {file_name}]"
+                inbound_attachments.append(
+                    InboundAttachment(
+                        id=file_key,
+                        name=file_name,
+                        content_type=_video_content_type(file_name) or "video/mp4",
                         raw=content_dict,
                     )
                 )

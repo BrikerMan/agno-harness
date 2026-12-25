@@ -26,6 +26,11 @@ class InboundAttachment(BaseModel):
     def is_image(self) -> bool:
         return (self.content_type or "").startswith("image/")
 
+    @property
+    def is_video(self) -> bool:
+        """A clip sent in chat (Lark ``media`` or a ``file`` whose name looks like video)."""
+        return (self.content_type or "").startswith("video/")
+
 
 @runtime_checkable
 class AttachmentProcessor(Protocol):

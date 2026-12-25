@@ -228,7 +228,7 @@ from .tools import (
     todo_write,
 )
 
-__version__ = "0.3.20"
+__version__ = "0.3.21"
 install_sealed_history_hook()
 
 
