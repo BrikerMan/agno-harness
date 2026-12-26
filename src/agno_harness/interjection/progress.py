@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from collections.abc import AsyncIterator
@@ -98,6 +99,8 @@ class ProgressTrackerModule(Module):
         data = self.data(run)
         data["args_by_id"] = {}
         data["tool_by_id"] = {}
+        with contextlib.suppress(Exception):
+            await self.registry.flush(run.thread_id)
         return
         yield  # pragma: no cover
 
@@ -205,6 +208,8 @@ class ProgressTrackerModule(Module):
 
     async def on_run_finish(self, run: RunScope, *, error: bool) -> AsyncIterator[BaseEvent]:
         self.registry.finish_run(run.thread_id, run.run_id, error=error)
+        with contextlib.suppress(Exception):
+            await self.registry.flush(run.thread_id)
         return
         yield  # pragma: no cover
 

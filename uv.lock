@@ -53,7 +53,7 @@ wheels = [
 
 [[package]]
 name = "agno-harness"
-version = "0.3.21"
+version = "0.3.22"
 source = { editable = "." }
 dependencies = [
     { name = "ag-ui-protocol" },

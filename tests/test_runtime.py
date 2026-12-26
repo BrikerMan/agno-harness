@@ -1155,3 +1155,92 @@ class TestAgentScope:
         await stream(b, make_input(thread_id="thread-2", run_id="run-2"))
         assert len(await a.list_threads()) == 2
         assert [t["threadId"] for t in await a.list_threads(agent_id="ipv-agent")] == ["thread-2"]
+
+
+async def test_stream_events_cancellation_seals_run_and_clears_stale_checkpoint(tmp_path):
+    from agno.db.sqlite import AsyncSqliteDb
+
+    from agno_harness.runtime.compression import SmartCompressionManager
+    from agno_harness.stores import InMemoryThreadStore, Stores
+
+    class SlowCheckpointingAgent:
+        def __init__(self, db):
+            self.id = "butler"
+            self.db = db
+            self.compression_manager = SmartCompressionManager()
+            self.started = asyncio.Event()
+            self.gate = asyncio.Event()
+            self.first_turn = True
+
+        def arun(self, *args, **kwargs):
+            return self._stream()
+
+        async def _stream(self):
+            if self.first_turn:
+                self.first_turn = False
+                self.compression_manager.last_checkpoint = {"content": "stale"}
+                yield content("Working on turn 1...")
+                self.started.set()
+                await self.gate.wait()
+            else:
+                self.started.set()
+                await self.gate.wait()
+
+    db = AsyncSqliteDb(db_file=str(tmp_path / "cancel.db"))
+    agent = SlowCheckpointingAgent(db)
+    threads = InMemoryThreadStore()
+    runtime = AgentRuntime(
+        agent=agent,
+        db=db,
+        stores=Stores(threads=threads),
+        allow_ephemeral_agno_db=True,
+    )
+    sid = "sess-cancel"
+
+    # Turn 1: cancel mid-stream
+    async def consume_turn1():
+        async for _ in runtime.stream_events(
+            make_input("Turn 1 task", thread_id=sid, run_id="r1"),
+            user_id="u-1",
+        ):
+            pass
+
+    t1 = asyncio.create_task(consume_turn1())
+    await agent.started.wait()
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    assert agent.compression_manager.last_checkpoint is None
+    t_rec = await threads.get_thread(sid)
+    assert t_rec is not None and t_rec.get("status") == "cancelled"
+
+    session1 = await db.get_session(session_id=sid, user_id="u-1")
+    assert session1 is not None
+    assert session1.user_id == "u-1"
+    assert session1.runs[0].metadata["sealed"] is True
+    assert any("Turn 1 task" in str(m.content) for m in session1.get_messages() if m.role == "user")
+
+    # Turn 2: cancel immediately before first token
+    agent.started = asyncio.Event()
+
+    async def consume_turn2():
+        async for _ in runtime.stream_events(
+            make_input("Turn 2 task", thread_id=sid, run_id="r2"),
+            user_id="u-1",
+        ):
+            pass
+
+    t2 = asyncio.create_task(consume_turn2())
+    await agent.started.wait()
+    t2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2
+
+    session2 = await db.get_session(session_id=sid, user_id="u-1")
+    assert session2 is not None
+    runs_by_id = {r.run_id: r for r in session2.runs}
+    assert runs_by_id["r2"].metadata["sealed"] is True
+    user_contents = [str(m.content) for m in session2.get_messages() if m.role == "user"]
+    assert any("Turn 1 task" in c for c in user_contents)
+    assert any("Turn 2 task" in c for c in user_contents)

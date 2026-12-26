@@ -164,3 +164,223 @@ def test_sealed_run_reaches_next_turn_history_from_real_db(tmp_path: Path) -> No
     assert history[-1].tool_call_id == "call_1"
     # The persisted status is untouched by the hook.
     assert after.runs[0].status == RunStatus.cancelled
+
+
+def test_seal_synthesized_session_preserves_user_id_for_agno_get_session(tmp_path: Path) -> None:
+    """A synthesized first run must carry user_id so Agno's scoped get_session finds it."""
+    from agno_harness.runtime.closure import install_sealed_history_hook
+
+    install_sealed_history_hook()
+    db_file = tmp_path / "agno_synth_uid.db"
+
+    async def scenario() -> None:
+        db = AsyncSqliteDb(db_file=str(db_file))
+        sid = "s-synth-uid"
+        rid = "r-synth-1"
+
+        ok1 = await seal_session_run(
+            db,
+            sid,
+            rid,
+            user_id="u-1",
+            agent_id="butler",
+            reason="Run cancelled",
+            synthesize_if_missing=True,
+            fallback_task_text="Analyze Q4",
+        )
+        assert ok1 is True
+
+        # Idempotent re-seal (and without passing user_id) must not duplicate or clear user_id
+        ok2 = await seal_session_run(
+            db,
+            sid,
+            rid,
+            reason="Run cancelled",
+            fallback_task_text="Analyze Q4",
+        )
+        assert ok2 is True
+
+        reader = AsyncSqliteDb(db_file=str(db_file))
+        session = await reader.get_session(session_id=sid, user_id="u-1")
+        assert session is not None
+        assert session.user_id == "u-1"
+        assert len(session.runs) == 1
+        assert session.runs[0].user_id == "u-1"
+        assert session.runs[0].metadata["sealed"] is True
+
+        msgs = session.get_messages()
+        user_msgs = [m.content for m in msgs if m.role == "user"]
+        asst_msgs = [m.content for m in msgs if m.role == "assistant"]
+        assert user_msgs == ["Analyze Q4"]
+        assert len(asst_msgs) == 1
+
+    asyncio.run(scenario())
+
+
+def test_seal_turn2_immediate_stop_preserves_real_user_prompt(tmp_path: Path) -> None:
+    """Turn 2+ stopped immediately before tools/tokens must still be sealed with its prompt."""
+    from agno_harness.runtime.closure import install_sealed_history_hook
+
+    install_sealed_history_hook()
+    db_file = tmp_path / "agno_turn2_stop.db"
+
+    async def scenario() -> None:
+        db = AsyncSqliteDb(db_file=str(db_file))
+        sid = "s-turn2"
+        run1 = RunOutput(
+            run_id="r-1",
+            agent_id="agent",
+            user_id="u-1",
+            session_id=sid,
+            status=RunStatus.completed,
+            content="Hello!",
+            messages=[
+                Message(role="user", content="Hi"),
+                Message(role="assistant", content="Hello!"),
+            ],
+        )
+        await db.upsert_session(
+            AgentSession(session_id=sid, agent_id="agent", user_id="u-1", runs=[run1])
+        )
+        await db.upsert_run(run1, session_id=sid, user_id="u-1")
+
+        # Turn 2 cancelled immediately with 0 tools and placeholder cancel content
+        run2 = RunOutput(
+            run_id="r-2",
+            agent_id="agent",
+            user_id="u-1",
+            session_id=sid,
+            status=RunStatus.cancelled,
+            content="Operation cancelled by user",
+            messages=[Message(role="user", content="Write Q4 review")],
+        )
+        await db.upsert_run(run2, session_id=sid, user_id="u-1")
+
+        assert await seal_session_run(db, sid, "r-2", user_id="u-1", reason="Run cancelled") is True
+
+        # Turn 3 cancelled with empty messages list; fallback_task_text must be injected
+        run3 = RunOutput(
+            run_id="r-3",
+            agent_id="agent",
+            user_id="u-1",
+            session_id=sid,
+            status=RunStatus.cancelled,
+            content="Operation cancelled by user",
+            messages=[],
+        )
+        await db.upsert_run(run3, session_id=sid, user_id="u-1")
+
+        assert (
+            await seal_session_run(
+                db,
+                sid,
+                "r-3",
+                user_id="u-1",
+                reason="Run cancelled",
+                fallback_task_text="Draft executive summary",
+            )
+            is True
+        )
+
+        reader = AsyncSqliteDb(db_file=str(db_file))
+        session = await reader.get_session(session_id=sid, user_id="u-1")
+        assert session is not None
+        runs_by_id = {r.run_id: r for r in session.runs}
+        assert runs_by_id["r-2"].metadata["sealed"] is True
+        assert runs_by_id["r-3"].metadata["sealed"] is True
+
+        user_msgs = [m.content for m in session.get_messages() if m.role == "user"]
+        assert user_msgs == ["Hi", "Write Q4 review", "Draft executive summary"]
+
+    asyncio.run(scenario())
+
+
+def test_seal_waits_for_agno_background_tasks_and_does_not_mutate_cache(tmp_path: Path) -> None:
+    """seal_session_run awaits Agno _background_tasks, copies cached runs, and drops cache."""
+    import importlib
+
+    db_file = tmp_path / "agno_bgtask.db"
+
+    async def scenario() -> None:
+        db = AsyncSqliteDb(db_file=str(db_file))
+        sid = "s-bg"
+        rid = "r-bg"
+
+        seed = RunOutput(
+            run_id="r-seed",
+            agent_id="agent",
+            user_id="u-1",
+            session_id=sid,
+            status=RunStatus.completed,
+            content="seeded",
+            messages=[
+                Message(role="user", content="seed"),
+                Message(role="assistant", content="seeded"),
+            ],
+        )
+        await db.upsert_session(
+            AgentSession(session_id=sid, agent_id="agent", user_id="u-1", runs=[seed])
+        )
+        await db.upsert_run(seed, session_id=sid, user_id="u-1")
+
+        # Prime _run_object_cache if present
+        primed = await db.get_session(session_id=sid, user_id="u-1")
+        assert primed is not None
+        cached_seed_ref = primed.runs[0]
+
+        run_mod = importlib.import_module("agno.agent._run")
+        bg_tasks = getattr(run_mod, "_background_tasks", None)
+
+        async def late_agno_persist() -> None:
+            await asyncio.sleep(0.08)
+            late_run = RunOutput(
+                run_id=rid,
+                agent_id="agent",
+                user_id="u-1",
+                session_id=sid,
+                status=RunStatus.cancelled,
+                content="Operation cancelled by user",
+                messages=[Message(role="user", content="Late cancelled turn")],
+            )
+            await db.upsert_run(late_run, session_id=sid, user_id="u-1")
+
+        task = asyncio.create_task(late_agno_persist())
+        if isinstance(bg_tasks, set):
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
+
+        ok = await seal_session_run(
+            db,
+            sid,
+            rid,
+            user_id="u-1",
+            reason="Run cancelled",
+            allow_fallback_latest=False,
+        )
+        assert ok is True
+        await task
+
+        # Cached seed object must never have been mutated
+        assert not (cached_seed_ref.metadata or {}).get("sealed")
+
+        # Same db instance must read fresh sealed metadata (cache invalidated)
+        loaded = await db.get_session(session_id=sid, user_id="u-1")
+        assert loaded is not None
+        runs_by_id = {r.run_id: r for r in loaded.runs}
+        assert runs_by_id[rid].metadata["sealed"] is True
+
+    asyncio.run(scenario())
+
+
+def test_attach_checkpoint_missing_run_id_does_not_corrupt_previous_run(tmp_path: Path) -> None:
+    db_file = tmp_path / "agno_cp_missing.db"
+    db = _seed_sync(db_file)
+
+    ok = asyncio.run(
+        attach_checkpoint_to_session(db, SESSION_ID, "missing-run-id", {"content": "# CP"})
+    )
+    assert ok is False
+
+    reader = SqliteDb(db_file=str(db_file))
+    run = reader.get_runs(session_id=SESSION_ID)[0]
+    assert not (run.metadata or {}).get("checkpoint")

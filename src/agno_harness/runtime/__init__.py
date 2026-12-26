@@ -17,6 +17,7 @@ picture.
 
 from .closure import (
     attach_checkpoint_to_session,
+    await_pending_agno_persists,
     clear_unfinished_task,
     close_dangling_tool_calls,
     get_unfinished_task,
@@ -127,6 +128,7 @@ __all__ = [
     "substream",
     "ui_block",
     "attach_checkpoint_to_session",
+    "await_pending_agno_persists",
     "clear_unfinished_task",
     "close_dangling_tool_calls",
     "compression_events_parser",

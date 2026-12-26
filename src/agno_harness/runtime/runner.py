@@ -14,6 +14,7 @@ different event pipeline keeps this and replaces the translator.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -99,27 +100,35 @@ class AgentRunner:
         channel = SideChannel(enabled=self.enable_subagent_streaming)
         bound = channel if self.enable_subagent_streaming else None
         merged = merge_side_channel(response_stream, channel).__aiter__()
-        while True:
-            # Bind the side channel and scope only while waiting on the agent/tools — never
-            # across ``yield`` to the HTTP consumer. Holding a ContextVar across
-            # an async-gen yield breaks on client disconnect (Token created in a
-            # different Context). ``enter_step`` is *not* here: the agent runs
-            # in the parent task ``merge_side_channel`` spawns, and that task
-            # enters the step around ``__anext__`` so LLM / tool / sub-agent
-            # spans nest under ``Agent.arun``.
-            with bind_channel(bound), bind_scope(scope):
-                try:
-                    if self.read_timeout is not None:
-                        item = await asyncio.wait_for(merged.__anext__(), timeout=self.read_timeout)
-                    else:
-                        item = await merged.__anext__()
-                except StopAsyncIteration:
-                    break
-                except TimeoutError as exc:
-                    raise TimeoutError(
-                        f"Upstream model stream timed out after {self.read_timeout}s of inactivity"
-                    ) from exc
-            yield item
+        try:
+            while True:
+                # Bind the side channel and scope only while waiting on the agent/tools — never
+                # across ``yield`` to the HTTP consumer. Holding a ContextVar across
+                # an async-gen yield breaks on client disconnect (Token created in a
+                # different Context). ``enter_step`` is *not* here: the agent runs
+                # in the parent task ``merge_side_channel`` spawns, and that task
+                # enters the step around ``__anext__`` so LLM / tool / sub-agent
+                # spans nest under ``Agent.arun``.
+                with bind_channel(bound), bind_scope(scope):
+                    try:
+                        if self.read_timeout is not None:
+                            item = await asyncio.wait_for(
+                                merged.__anext__(), timeout=self.read_timeout
+                            )
+                        else:
+                            item = await merged.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        raise TimeoutError(
+                            f"Upstream model stream timed out after {self.read_timeout}s of inactivity"
+                        ) from exc
+                yield item
+        finally:
+            aclose = getattr(merged, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(aclose())
 
     async def _open(
         self,

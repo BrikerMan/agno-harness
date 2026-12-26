@@ -1047,8 +1047,13 @@ class RelayApp:
                             target_db,
                             session_id=session_id,
                             run_id=run_id,
+                            user_id=key.sender_id,
+                            agent_id=self.runtime.agent_id,
                             reason="Interrupted by user",
                             partial_content=partial or None,
+                            allow_fallback_latest=False,
+                            synthesize_if_missing=True,
+                            fallback_task_text=prompt or None,
                         )
                     )
             with contextlib.suppress(Exception):

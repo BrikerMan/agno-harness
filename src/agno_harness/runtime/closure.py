@@ -27,6 +27,9 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
+import importlib
 import inspect
 import json
 import logging
@@ -117,6 +120,55 @@ def close_dangling_tool_calls(
     return sealed
 
 
+async def await_pending_agno_persists(timeout: float = 1.5) -> None:
+    """Wait briefly for Agno's detached cancellation-persist tasks to finish.
+
+    On ``CancelledError`` / ``GeneratorExit``, Agno schedules background writes
+    in ``agno.agent._run._background_tasks``. Waiting for them before reading
+    or sealing prevents a late Agno write from overwriting a sealed run with
+    ``metadata=None``.
+    """
+    tasks_set: Any = None
+    with contextlib.suppress(Exception):
+        run_mod = importlib.import_module("agno.agent._run")
+        tasks_set = getattr(run_mod, "_background_tasks", None)
+    if not tasks_set:
+        return
+    current = asyncio.current_task()
+    pending = [
+        t
+        for t in list(tasks_set)
+        if isinstance(t, asyncio.Task) and not t.done() and t is not current
+    ]
+    if not pending:
+        return
+    with contextlib.suppress(Exception):
+        await asyncio.wait(pending, timeout=timeout)
+
+
+def _invalidate_run_cache(db: Any, session_id: str) -> None:
+    """Drop cached ``RunOutput`` objects for ``session_id`` when present."""
+    cache = getattr(db, "_run_object_cache", None)
+    drop_session = getattr(cache, "drop_session", None)
+    if callable(drop_session):
+        with contextlib.suppress(Exception):
+            drop_session(session_id)
+
+
+def _extract_run_user_text(messages: list[Any] | None) -> str:
+    """Return the first real (non-history, non-checkpoint) user message text in a run."""
+    for msg in messages or []:
+        if (
+            getattr(msg, "role", None) == "user"
+            and not getattr(msg, "from_history", False)
+            and getattr(msg, "name", None) != "context_checkpoint"
+        ):
+            text = str(getattr(msg, "content", "") or "").strip()
+            if text and not text.startswith("[Context Checkpoint]"):
+                return text
+    return ""
+
+
 async def _get_db_session(db: Any, session_id: str) -> AgentSession | None:
     """Read a session from db, handling both sync and async DB instances."""
     if db is None:
@@ -203,9 +255,11 @@ async def _persist_run_change(
         except NotImplementedError:
             if not session_changed:
                 await _upsert_db_session(db, session)
+        _invalidate_run_cache(db, session.session_id)
         return
     if not session_changed:
         await _upsert_db_session(db, session)
+    _invalidate_run_cache(db, session.session_id)
 
 
 def _extract_first_task_prompt(session: AgentSession) -> str | None:
@@ -321,6 +375,8 @@ async def seal_session_run(
     session_id: str,
     run_id: str | None = None,
     *,
+    user_id: str | None = None,
+    agent_id: str | None = None,
     reason: str = "Interrupted by user",
     is_error: bool = False,
     extra_metadata: dict[str, Any] | None = None,
@@ -345,35 +401,42 @@ async def seal_session_run(
     if db is None or not session_id:
         return False
 
-    session, target_run = await _find_run_with_grace(
+    await await_pending_agno_persists()
+
+    session, orig_run = await _find_run_with_grace(
         db, session_id, run_id, allow_fallback_latest=allow_fallback_latest
     )
-    synthesized = False
-    if target_run is None:
+    session_changed = False
+    fallback_text = (fallback_task_text or "").strip() or (
+        str(progress_snapshot.get("task_text") or "").strip()
+        if isinstance(progress_snapshot, dict)
+        else ""
+    )
+    if orig_run is None:
         if not (synthesize_if_missing and run_id):
             return False
-        task_text = (
-            (fallback_task_text or "").strip()
-            or (
-                str(progress_snapshot.get("task_text") or "").strip()
-                if isinstance(progress_snapshot, dict)
-                else ""
-            )
-            or "[Interrupted task]"
-        )
+        task_text = fallback_text or "[Interrupted task]"
         synth_summary = _build_crash_summary(
             reason=reason,
             partial_content=partial_content,
             progress_snapshot=progress_snapshot,
         )
-        resolved_agent_id = getattr(session, "agent_id", None) if session is not None else None
+        resolved_agent_id = agent_id or (
+            getattr(session, "agent_id", None) if session is not None else None
+        )
         if not resolved_agent_id and not (
             session is not None and getattr(session, "team_id", None)
         ):
             resolved_agent_id = "agent"
+        resolved_user_id = (
+            user_id
+            if user_id is not None
+            else (getattr(session, "user_id", None) if session is not None else None)
+        )
         target_run = RunOutput(
             run_id=run_id,
             agent_id=resolved_agent_id,
+            user_id=resolved_user_id,
             session_id=session_id,
             status=RunStatus.error if is_error else RunStatus.cancelled,
             content=synth_summary,
@@ -387,15 +450,47 @@ async def seal_session_run(
             session = AgentSession(
                 session_id=session_id,
                 agent_id=resolved_agent_id,
+                user_id=resolved_user_id,
                 runs=[target_run],
             )
         else:
             if session.runs is None:
                 session.runs = []
-            session.runs.append(target_run)
-        synthesized = True
+            session.runs = [*session.runs, target_run]
+            if getattr(session, "user_id", None) is None and resolved_user_id is not None:
+                session.user_id = resolved_user_id
+            if (
+                getattr(session, "agent_id", None) is None
+                and not getattr(session, "team_id", None)
+                and resolved_agent_id is not None
+            ):
+                session.agent_id = resolved_agent_id
+        session_changed = True
     elif session is None:
         return False
+    else:
+        # Deep-copy before mutating so Agno's SessionRunObjectCache shared instances
+        # are never mutated in place.
+        target_run = copy.deepcopy(orig_run)
+        if session.runs is not None:
+            session.runs = [
+                target_run
+                if (r is orig_run or (run_id and getattr(r, "run_id", None) == run_id))
+                else r
+                for r in session.runs
+            ]
+        if user_id is not None:
+            if getattr(session, "user_id", None) is None:
+                session.user_id = user_id
+                session_changed = True
+            if getattr(target_run, "user_id", None) is None:
+                target_run.user_id = user_id
+        if agent_id is not None:
+            if getattr(session, "agent_id", None) is None and not getattr(session, "team_id", None):
+                session.agent_id = agent_id
+                session_changed = True
+            if getattr(target_run, "agent_id", None) is None:
+                target_run.agent_id = agent_id
 
     if getattr(target_run, "metadata", None) is None:
         target_run.metadata = {}
@@ -413,13 +508,30 @@ async def seal_session_run(
     if target_run.messages is None:
         target_run.messages = []
 
-    # Check whether this run is a subsequent empty retry (no tools, no content)
+    run_user_text = _extract_run_user_text(target_run.messages)
+    if not run_user_text and fallback_text:
+        msgs_with_user = list(target_run.messages)
+        insert_idx = 0
+        while insert_idx < len(msgs_with_user) and (
+            getattr(msgs_with_user[insert_idx], "role", None) == "system"
+            or getattr(msgs_with_user[insert_idx], "from_history", False)
+        ):
+            insert_idx += 1
+        msgs_with_user.insert(
+            insert_idx,
+            Message(role="user", content=fallback_text, add_to_agent_memory=True),
+        )
+        target_run.messages = msgs_with_user
+        run_user_text = fallback_text
+
+    # Check whether this run is a subsequent empty retry (no tools, no content, no real user turn)
     raw_msgs = list(target_run.messages)
     has_tools = bool(getattr(target_run, "tools", None)) or any(
         getattr(m, "role", None) == "tool" or bool(getattr(m, "tool_calls", None)) for m in raw_msgs
     )
     is_first_run = len(getattr(session, "runs", None) or []) <= 1
-    should_seal = is_first_run or has_tools or bool(effective_content)
+    has_real_user_turn = bool(run_user_text) and not run_user_text.startswith("[Continuation]")
+    should_seal = is_first_run or has_tools or bool(effective_content) or has_real_user_turn
 
     if target_run.metadata is not None:
         target_run.metadata["sealed"] = should_seal
@@ -490,7 +602,6 @@ async def seal_session_run(
                     ensure_ascii=False,
                 )
 
-    session_changed = synthesized
     orig_prompt = (extra_metadata or {}).get("original_task_prompt") or _extract_first_task_prompt(
         session
     )
@@ -657,12 +768,19 @@ async def attach_checkpoint_to_session(
     if db is None or not session_id or not checkpoint_data:
         return False
 
-    session, target_run = await _find_run_with_grace(db, session_id, run_id)
-    if not session or not session.runs:
+    await await_pending_agno_persists()
+
+    session, orig_run = await _find_run_with_grace(
+        db, session_id, run_id, allow_fallback_latest=(run_id is None)
+    )
+    if not session or not session.runs or orig_run is None:
         return False
 
-    if target_run is None:
-        target_run = session.runs[-1]
+    target_run = copy.deepcopy(orig_run)
+    session.runs = [
+        target_run if (r is orig_run or (run_id and getattr(r, "run_id", None) == run_id)) else r
+        for r in session.runs
+    ]
 
     if getattr(target_run, "metadata", None) is None:
         target_run.metadata = {}

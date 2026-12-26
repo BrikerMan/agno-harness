@@ -280,9 +280,10 @@ class LongRunManager:
                             value=getattr(ev, "value", None),
                         )
 
+        resume = detect_resume(run_input)
+        prompt = extract_resume_input(resume) if resume else last_user_text(run_input.messages)
+
         if self.interjection is not None:
-            resume = detect_resume(run_input)
-            prompt = extract_resume_input(resume) if resume else last_user_text(run_input.messages)
             props = run_input.forwarded_props if isinstance(run_input.forwarded_props, dict) else {}
 
             async def _cancel_this_run() -> None:
@@ -350,9 +351,14 @@ class LongRunManager:
                                 target_db,
                                 session_id=thread_id,
                                 run_id=run_id,
+                                user_id=user_id,
+                                agent_id=self.runtime.agent_id,
                                 reason="Aborted by user",
                                 is_error=False,
                                 partial_content="".join(partial_chunks) or None,
+                                allow_fallback_latest=False,
+                                synthesize_if_missing=True,
+                                fallback_task_text=prompt or None,
                             )
                         )
             raise
@@ -592,8 +598,11 @@ class LongRunManager:
                     target_db,
                     session_id=record.thread_id,
                     run_id=run_id,
+                    user_id=getattr(record, "user_id", None),
+                    agent_id=self.runtime.agent_id,
                     reason="Aborted by user",
                     is_error=False,
+                    allow_fallback_latest=False,
                 )
         return True
 

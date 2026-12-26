@@ -111,6 +111,7 @@ async def merge_side_channel(
     channel_task: asyncio.Task[Any] | None = asyncio.ensure_future(channel.get())
     open_brackets = 0
     held: list[Any] = []
+    parent_exhausted = False
 
     try:
         while parent_task is not None:
@@ -130,6 +131,7 @@ async def merge_side_channel(
             if parent_task in done:
                 sentinel = parent_task.result()
                 if sentinel is _EXHAUSTED:
+                    parent_exhausted = True
                     parent_task = None
                     break
                 if open_brackets:
@@ -150,6 +152,11 @@ async def merge_side_channel(
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+        if not parent_exhausted:
+            aclose = getattr(parent_iter, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(BaseException):
+                    await aclose()
 
 
 def _bracket_of(item: Any) -> int:

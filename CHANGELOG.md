@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.22
+
+### Fixed
+
+- **Reliable cancellation sealing & deterministic stream teardown (`AgentRuntime.stream_events`, `AgentRunner`, `merge_side_channel`)**:
+  - `AgentRuntime.stream_events` now catches `asyncio.CancelledError`, clears any stale `SmartCompressionManager.last_checkpoint` on reused agents, records thread cancellation, tears down translator modules, and seals/synthesizes the interrupted run with `user_id`, `agent_id`, and `fallback_task_text` inside `asyncio.shield(...)` before re-raising `CancelledError`.
+  - `merge_side_channel`, `AgentRunner.run`, and `AgentRuntime._pump` deterministically close upstream `agent.arun` iterators on early exit/disconnect/cancellation before session sealing runs.
+- **Session sealing & cache safety (`agno_harness.runtime.closure`)**:
+  - Added `await_pending_agno_persists()` to wait for Agno's detached `agno.agent._run._background_tasks` before reading/sealing, preventing late writes from overwriting `metadata["sealed"]`.
+  - `seal_session_run` now accepts optional `user_id` and `agent_id`, preserves ownership on synthesized sessions/runs so scoped `get_session(session_id, user_id=...)` queries find them, deep-copies `RunOutput` before mutation, invalidates `db._run_object_cache`, injects missing `role="user"` messages from `fallback_task_text`, and seals Turn 2+ real user turns stopped before first token/tool while keeping empty `[Continuation]` retries unsealed.
+  - `attach_checkpoint_to_session` refuses to fall back to an earlier run when an explicit `run_id` is missing and deep-copies before mutation.
+- **Immediate progress persistence (`ProgressTrackerModule`)**:
+  - Flushes `RunProgressSnapshot` to durable storage immediately on `on_run_start` and `on_run_finish` so crash recovery has `run_id` and `task_text` even before any tool call completes.
+
+### Changed
+
+- Bump package version to `0.3.22` (`pyproject.toml`, `src/agno_harness/__init__.py`, `uv.lock`).
+
 ## 0.3.21
 
 ### Added

@@ -33,6 +33,7 @@ FastAPI, so that path works in a script or a worker.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import uuid
@@ -357,6 +358,8 @@ class AgentRuntime:
             tracer=tracer,
         )
 
+        self._clear_transient_compression_checkpoint()
+
         error: BaseException | None = None
         disconnected = False
         is_paused = False
@@ -424,12 +427,49 @@ class AgentRuntime:
             scope.disconnected = True
             if tracer is not None:
                 tracer.stage("client_disconnected")
+        except asyncio.CancelledError:
+            self._clear_transient_compression_checkpoint()
+            if tracer is not None:
+                tracer.stage("run_cancelled")
+            target_db = self.db or getattr(self.agent, "db", None)
+
+            async def _cleanup_cancelled() -> None:
+                if getattr(self.stores, "threads", None) is not None:
+                    with contextlib.suppress(Exception):
+                        await self.stores.threads.set_cancelled(
+                            scope.thread_id,
+                            reason="Run cancelled",
+                            run_id=scope.run_id,
+                        )
+                async for _ in translator.teardown(error=False):
+                    pass
+                translator.record_outcome()
+                if target_db is not None:
+                    with contextlib.suppress(Exception):
+                        await seal_session_run(
+                            target_db,
+                            session_id=scope.thread_id,
+                            run_id=scope.run_id,
+                            user_id=scope.user_id,
+                            agent_id=self.agent_id,
+                            reason="Run cancelled",
+                            is_error=False,
+                            partial_content=translator.accumulated_text or None,
+                            allow_fallback_latest=False,
+                            synthesize_if_missing=True,
+                            fallback_task_text=scope.user_text or None,
+                        )
+
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(_cleanup_cancelled())
+            raise
         except Exception as exc:  # noqa: BLE001 - any failure becomes RUN_ERROR
             error = exc
 
         target_db = self.db or getattr(self.agent, "db", None)
 
         if disconnected:
+            self._clear_transient_compression_checkpoint()
             if getattr(self.stores, "threads", None) is not None:
                 with contextlib.suppress(Exception):
                     await self.stores.threads.set_cancelled(
@@ -451,9 +491,14 @@ class AgentRuntime:
                         target_db,
                         session_id=scope.thread_id,
                         run_id=scope.run_id,
+                        user_id=scope.user_id,
+                        agent_id=self.agent_id,
                         reason="Client disconnected / cancelled",
                         is_error=False,
                         partial_content=translator.accumulated_text or None,
+                        allow_fallback_latest=False,
+                        synthesize_if_missing=True,
+                        fallback_task_text=scope.user_text or None,
                     )
             return
 
@@ -470,14 +515,22 @@ class AgentRuntime:
             yield event
 
         if error is not None:
+            is_cancelled_error = isinstance(error, AgentRunFailed) and error.code == "RunCancelled"
             if getattr(self.stores, "threads", None) is not None:
                 with contextlib.suppress(Exception):
-                    await self.stores.threads.set_finished(
-                        scope.thread_id,
-                        is_error=True,
-                        error_reason=str(error),
-                        run_id=scope.run_id,
-                    )
+                    if is_cancelled_error:
+                        await self.stores.threads.set_cancelled(
+                            scope.thread_id,
+                            reason=str(error),
+                            run_id=scope.run_id,
+                        )
+                    else:
+                        await self.stores.threads.set_finished(
+                            scope.thread_id,
+                            is_error=True,
+                            error_reason=str(error),
+                            run_id=scope.run_id,
+                        )
             async for event in translator.fail(error):
                 yield event
             for event in translator.close():
@@ -488,9 +541,14 @@ class AgentRuntime:
                         target_db,
                         session_id=scope.thread_id,
                         run_id=scope.run_id,
+                        user_id=scope.user_id,
+                        agent_id=self.agent_id,
                         reason=str(error),
-                        is_error=True,
+                        is_error=not is_cancelled_error,
                         partial_content=translator.accumulated_text or None,
+                        allow_fallback_latest=False,
+                        synthesize_if_missing=True,
+                        fallback_task_text=scope.user_text or None,
                     )
             return
 
@@ -562,6 +620,11 @@ class AgentRuntime:
                 async for out in translator.inject(event):
                     yield out
 
+    def _clear_transient_compression_checkpoint(self) -> None:
+        mgr = getattr(self.agent, "compression_manager", None)
+        if mgr is not None and hasattr(mgr, "last_checkpoint"):
+            mgr.last_checkpoint = None
+
     async def _pump(
         self,
         translator: EventTranslator,
@@ -572,11 +635,17 @@ class AgentRuntime:
         if self.harness_db is not None and hasattr(self.harness_db, "ensure_tables"):
             await self.harness_db.ensure_tables()
 
-        async for item in self.runner.run(run_input, scope):
-            if request is not None and await _is_disconnected(request):
-                raise _Disconnected
-            async for event in translator.feed(item):
-                yield event
+        items = self.runner.run(run_input, scope)
+        aclose = getattr(items, "aclose", None)
+        try:
+            async for item in items:
+                if request is not None and await _is_disconnected(request):
+                    raise _Disconnected
+                async for event in translator.feed(item):
+                    yield event
+        finally:
+            if callable(aclose):
+                await aclose()
 
     # ── history ───────────────────────────────────────────────────────────
 

@@ -126,6 +126,7 @@ from .runtime import (
     SubStream,
     ThreadService,
     attach_checkpoint_to_session,
+    await_pending_agno_persists,
     clear_unfinished_task,
     close_dangling_tool_calls,
     compression_events_parser,
@@ -228,7 +229,7 @@ from .tools import (
     todo_write,
 )
 
-__version__ = "0.3.21"
+__version__ = "0.3.22"
 install_sealed_history_hook()
 
 
@@ -501,6 +502,7 @@ __all__ = [
     "apply_patch_block",
     "apply_search_replace",
     "attach_checkpoint_to_session",
+    "await_pending_agno_persists",
     "attach_session_close_digest",
     "build_continuation_prompt",
     "clear_partial_state",

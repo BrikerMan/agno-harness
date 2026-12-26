@@ -79,13 +79,20 @@ async def test_sqlalchemy_interjection_store_lifecycle(tmp_path: Path) -> None:
         remaining = await store.list_queued_tasks("sess-1")
         assert [t.id for t in remaining] == [qt1.id]
 
-        # ProgressTrackerModule flushes snapshot to SQLAlchemyInterjectionStore on tool completion
+        # ProgressTrackerModule flushes snapshot immediately on_run_start before any tool runs
         registry = ProgressRegistry(store=store)
         mod = ProgressTrackerModule(registry=registry)
         scope = make_run_scope(thread_id="sess-1", run_id="run-2")
         scope.user_text = "Generate report"
         async for _ in mod.on_run_start(scope):
             pass
+        started_prog = await store.get_progress("sess-1")
+        assert started_prog is not None
+        assert started_prog.run_id == "run-2"
+        assert started_prog.task_text == "Generate report"
+        assert started_prog.phase == "starting"
+
+        # And also flushes updated snapshot on tool completion
         await mod.observe(ToolCallStartEvent(tool_call_id="tc1", tool_call_name="read_file"), scope)
         await mod.observe(
             ToolCallArgsEvent(tool_call_id="tc1", delta='{"path": "sales.csv"}'), scope
