@@ -168,4 +168,4 @@ python agent.py
 
 ## 开源协议
 
-MIT License © [Eliyar Eziz](https://github.com/eliyar-eziz)
+MIT License © [Eliyar Eziz](https://github.com/BrikerMan)

@@ -1,15 +1,7 @@
-# ==============================================================================
-# File:         workspace.py
-# Author:       Eliyar Eziz(eliyar917@gmail.com)
-# Description:  Safe workspace access and manipulation toolkit for agno-harness.
-#               Provides isolated read/glob/grep tools, with optional write/patch.
-#
-# Usage:
-#     from agno_harness.tools import WorkspaceToolkit
-#     ws = WorkspaceToolkit(allow_write=False)
-#
-# Copyright (c) 2026. All rights reserved.
-# ==============================================================================
+"""Safe workspace access and manipulation toolkit for agno-harness.
+
+Provides isolated read/glob/grep tools, with optional write/patch support.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-.PHONY: help sync lint format test ci check run
+.PHONY: help sync lint format test ci check
 
 help:
 	@echo "Available commands:"
@@ -8,7 +8,6 @@ help:
 	@echo "  make test    - Run pytest test suite"
 	@echo "  make ci      - Non-mutating lint + typecheck + test (for GitHub Actions)"
 	@echo "  make check   - Format, then lint and test"
-	@echo "  make run     - Run the in-repo CLI demo"
 
 sync:
 	uv sync --all-extras
@@ -31,6 +30,3 @@ ci:
 	uv run pytest tests
 
 check: format lint test
-
-run:
-	uv run python examples/01_cli_demo.py

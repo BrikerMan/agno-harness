@@ -178,4 +178,4 @@ Index: [docs/en/README.md](docs/en/README.md) · [docs/zh/README.md](docs/zh/REA
 
 ## License
 
-MIT © [Eliyar Eziz](https://github.com/eliyar-eziz)
+MIT © [Eliyar Eziz](https://github.com/BrikerMan)
