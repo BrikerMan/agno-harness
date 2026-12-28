@@ -118,7 +118,10 @@ ARG UV_DEFAULT_INDEX=""
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/pw-browsers
 
-RUN UV_INDEX_FLAG=""; \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libatomic1 \
+    && rm -rf /var/lib/apt/lists/* && \
+    UV_INDEX_FLAG=""; \
     if [ -n "$UV_DEFAULT_INDEX" ]; then UV_INDEX_FLAG="--default-index $UV_DEFAULT_INDEX"; fi; \
     uv pip install --python /opt/analytics-venv/bin/python --no-cache $UV_INDEX_FLAG \
         python-pptx \

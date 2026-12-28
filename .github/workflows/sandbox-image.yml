@@ -64,6 +64,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/brikerman/agno-harness-sandbox
+          flavor: |
+            latest=false
           tags: ${{ matrix.tags }}
 
       - name: Build and push ${{ matrix.target }} sandbox image

@@ -962,6 +962,14 @@ class TestInstructionsAndArtifacts:
         assert "uv-bin" not in slim_runtime
         assert "/usr/local/bin/uv" not in slim_runtime
 
+        office_builder = dockerfile.split("AS office-builder\n", maxsplit=1)[1].split(
+            "AS office\n", 1
+        )[0]
+        assert "libatomic1" in office_builder
+        assert office_builder.index("libatomic1") < office_builder.index(
+            "playwright install chromium-headless-shell"
+        )
+
         office_runtime = dockerfile.split("AS office\n", maxsplit=1)[1]
         assert "uv-bin" not in office_runtime
         assert "/usr/local/bin/uv" not in office_runtime
@@ -973,3 +981,7 @@ class TestInstructionsAndArtifacts:
         matrix_entries = workflow["jobs"]["build-and-push"]["strategy"]["matrix"]["include"]
         targets = [entry["target"] for entry in matrix_entries]
         assert targets == ["slim", "analytics", "office"]
+        meta_step = next(
+            s for s in workflow["jobs"]["build-and-push"]["steps"] if s.get("id") == "meta"
+        )
+        assert "latest=false" in meta_step["with"]["flavor"]
