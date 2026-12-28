@@ -147,6 +147,8 @@ openshell provider create analytics-api \
 
 Attach `providers=["analytics-api"]` in `SandboxConfig(mode="scoped-egress", ...)`. Inside the sandbox, Python sends normal requests to the allowed host without ever seeing the raw secret.
 
+> **Important:** Do **not** duplicate a `host:port` that is already declared on an attached OpenShell provider inside `allowed_endpoints`. OpenShell automatically composes each attached provider's endpoints as `_provider_<name>`, and listing the same `host:port` again in `allowed_endpoints` fails policy validation with an endpoint overlap error. Reserve `allowed_endpoints` for non-provider hosts only.
+
 ### Dynamic read-only egress with HITL
 
 When `mode="scoped-egress"` and `allow_dynamic_egress="hitl"`:

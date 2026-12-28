@@ -245,12 +245,17 @@ async def test_live_5_scoped_egress_provider_and_public_api() -> None:
     target_url = os.environ.get(
         "AGNO_HARNESS_OPENSHELL_TEST_URL", f"https://{target_host}{default_path}"
     )
+    # When an OpenShell provider is attached, OpenShell automatically composes
+    # the provider's endpoints as ``_provider_<name>``. Duplicating the same
+    # host:port in ``allowed_endpoints`` causes an endpoint ambiguity error.
     cfg = SandboxConfig(
         mode="scoped-egress",
         image=_base_image(),
         namespace="live",
         providers=[provider] if provider else [],
-        allowed_endpoints=[EndpointRule(host=target_host, port=443, access="read-only")],
+        allowed_endpoints=(
+            [] if provider else [EndpointRule(host=target_host, port=443, access="read-only")]
+        ),
     )
     mgr = SandboxSessionManager(cfg, backend)
     tid = _unique_thread("egress")

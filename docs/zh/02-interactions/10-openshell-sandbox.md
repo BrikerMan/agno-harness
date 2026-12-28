@@ -146,6 +146,8 @@ openshell provider create analytics-api \
 
 在 `SandboxConfig(mode="scoped-egress", providers=["analytics-api"], ...)` 中挂载后，沙箱内 Python 代码无需接触任何明文凭证即可完成请求。
 
+> **注意：** 不要在 `allowed_endpoints` 中重复声明已挂载 OpenShell Provider 自带的 `host:port`。OpenShell 会自动将已挂载 Provider 的端点组合为 `_provider_<name>`，若在 `allowed_endpoints` 中再次配置相同的 `host:port`，会触发策略校验失败（endpoint overlap / 元数据冲突）。`allowed_endpoints` 仅用于配置非 Provider 的额外白名单域名。
+
 ### 动态只读出站与 HITL 审批
 
 当 `mode="scoped-egress"` 且 `allow_dynamic_egress="hitl"` 时：
