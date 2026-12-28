@@ -38,6 +38,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "src" / "agno_harness"
 FORBIDDEN: dict[str, tuple[str, ...]] = {
     "core": ("agno", "fastapi", "starlette", "opentelemetry"),
     "runtime": ("fastapi", "starlette", "opentelemetry"),
+    "sandbox": ("fastapi", "starlette", "opentelemetry"),
     "stores": ("fastapi", "starlette", "opentelemetry"),
     "transport": ("opentelemetry",),
 }
@@ -150,3 +151,17 @@ def test_driving_a_run_by_hand_does_not_load_the_transport() -> None:
         "EventTranslator(scope=make_run_scope(thread_id='t', run_id='r'))"
     )
     assert "agno_harness.transport" not in loaded
+
+
+def test_importing_the_toolbox_does_not_load_the_sandbox_layer() -> None:
+    """The sandbox subsystem and its optional openshell extra stay lazy."""
+    loaded = _modules_after("import agno_harness")
+    assert "agno_harness.sandbox" not in loaded
+    assert "openshell" not in loaded
+
+
+def test_the_sandbox_layer_loads_on_demand_without_importing_openshell() -> None:
+    """Accessing sandbox symbols loads agno_harness.sandbox without eagerly importing openshell."""
+    loaded = _modules_after("import agno_harness; agno_harness.SandboxConfig()")
+    assert "agno_harness.sandbox" in loaded
+    assert "openshell" not in loaded

@@ -1,0 +1,891 @@
+"""Comprehensive unit tests for ``agno_harness.sandbox``."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+import yaml
+from ag_ui.core import CustomEvent
+from pydantic import ValidationError
+
+from agno_harness import AgentRuntime
+from agno_harness.runtime.module import ModuleRegistry
+from agno_harness.runtime.scope import bind_scope
+from agno_harness.runtime.sidechannel import SideChannel, bind_channel
+from agno_harness.runtime.translator import make_run_scope
+from agno_harness.sandbox import (
+    DEFAULT_PREINSTALLED_PACKAGES,
+    EVENT_SANDBOX_ARTIFACT_EXPORTED,
+    EVENT_SANDBOX_EGRESS_UPDATED,
+    EVENT_SANDBOX_EXEC_FINISHED,
+    EVENT_SANDBOX_EXEC_HEARTBEAT,
+    EVENT_SANDBOX_EXEC_STARTED,
+    MAX_SANDBOX_NAME_LENGTH,
+    EgressGuard,
+    EndpointRule,
+    ExecResult,
+    HeartbeatCallback,
+    OpenShellBackend,
+    OpenShellSandboxToolkit,
+    PreflightReport,
+    SandboxBridgeModule,
+    SandboxConfig,
+    SandboxFileInfo,
+    SandboxProgressEvent,
+    SandboxSessionManager,
+    SandboxState,
+    build_sandbox_instructions,
+    detect_recovery_hint,
+    make_sandbox_name,
+    render_policy_yaml,
+    validate_sandbox_subpath,
+)
+
+from .conftest import FakeAgent, run_completed
+
+# ── Fake backend for deterministic lifecycle & toolkit testing ────────────
+
+
+class FakeSandboxBackend:
+    """In-memory ``SandboxBackend`` recording calls and virtual files."""
+
+    def __init__(self) -> None:
+        self.states: dict[str, SandboxState] = {}
+        self.files: dict[str, dict[str, bytes]] = {}
+        self.egress_added: list[tuple[str, str, int, str]] = []
+        self.calls: list[tuple[str, Any]] = []
+        self.create_delay: float = 0.0
+        self.next_exec_result: ExecResult | None = None
+        self.emit_heartbeats: list[tuple[float, str]] = []
+
+    async def preflight_check(self, config: SandboxConfig) -> PreflightReport:
+        self.calls.append(("preflight_check", config.image))
+        return PreflightReport(
+            ok=True,
+            cli_version="0.1.14",
+            gateway_version="0.1.14",
+            sdk_version="0.1.14",
+            image_present=True,
+        )
+
+    async def get_state(self, name: str, *, workspace: str) -> SandboxState:
+        self.calls.append(("get_state", (name, workspace)))
+        return self.states.get(name, "missing")
+
+    async def create_sandbox(self, name: str, config: SandboxConfig) -> None:
+        self.calls.append(("create_sandbox", (name, config.workspace)))
+        if self.create_delay:
+            await asyncio.sleep(self.create_delay)
+        self.states[name] = "running"
+        self.files.setdefault(name, {})
+
+    async def start_sandbox(self, name: str, *, workspace: str) -> None:
+        self.calls.append(("start_sandbox", (name, workspace)))
+        self.states[name] = "running"
+
+    async def stop_sandbox(self, name: str, *, workspace: str) -> None:
+        self.calls.append(("stop_sandbox", (name, workspace)))
+        self.states[name] = "stopped"
+
+    async def delete_sandbox(self, name: str, *, workspace: str) -> None:
+        self.calls.append(("delete_sandbox", (name, workspace)))
+        self.states.pop(name, None)
+        self.files.pop(name, None)
+
+    async def exec_python(
+        self,
+        name: str,
+        code: str,
+        *,
+        workspace: str,
+        python_bin: str,
+        timeout_seconds: int,
+        max_output_bytes: int,
+        heartbeat_interval_seconds: int = 12,
+        on_heartbeat: HeartbeatCallback | None = None,
+        workdir: str = "/sandbox",
+    ) -> ExecResult:
+        self.calls.append(("exec_python", (name, code, timeout_seconds)))
+        if on_heartbeat is not None:
+            for elapsed, status in self.emit_heartbeats:
+                maybe = on_heartbeat(elapsed, status)
+                if asyncio.iscoroutine(maybe):
+                    await maybe
+        if self.next_exec_result is not None:
+            return self.next_exec_result
+        return ExecResult(exit_code=0, stdout="ok\n", stderr="", elapsed_seconds=0.12)
+
+    async def list_files(
+        self,
+        name: str,
+        directory: str,
+        *,
+        workspace: str,
+        python_bin: str,
+    ) -> list[SandboxFileInfo]:
+        self.calls.append(("list_files", (name, directory)))
+        prefix = directory.rstrip("/") + "/"
+        items = [
+            SandboxFileInfo(
+                path=p, size_bytes=len(content), modified_at="2026-01-01T00:00:00+00:00"
+            )
+            for p, content in sorted(self.files.get(name, {}).items())
+            if p.startswith(prefix)
+        ]
+        return items
+
+    async def upload_file(
+        self,
+        name: str,
+        local_path: Path,
+        sandbox_path: str,
+        *,
+        workspace: str,
+        allowed_root: str = "/sandbox/data",
+    ) -> str:
+        target = validate_sandbox_subpath(sandbox_path, allowed_root)
+        self.calls.append(("upload_file", (name, str(local_path), target)))
+        self.files.setdefault(name, {})[target] = local_path.read_bytes()
+        return target
+
+    async def download_file(
+        self,
+        name: str,
+        sandbox_path: str,
+        local_path: Path,
+        *,
+        workspace: str,
+        allowed_root: str = "/sandbox/outputs",
+    ) -> Path:
+        source = validate_sandbox_subpath(sandbox_path, allowed_root)
+        self.calls.append(("download_file", (name, source, str(local_path))))
+        data = self.files.get(name, {}).get(source, b"")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(data)
+        return local_path
+
+    async def add_egress_endpoint(
+        self,
+        name: str,
+        host: str,
+        *,
+        port: int = 443,
+        workspace: str,
+    ) -> None:
+        self.calls.append(("add_egress_endpoint", (name, host, port, workspace)))
+        self.egress_added.append((name, host, port, workspace))
+
+
+# ── 1. Config & EndpointRule validation ──────────────────────────────────
+
+
+class TestSandboxConfig:
+    def test_defaults_are_compute_only_and_fail_closed(self) -> None:
+        cfg = SandboxConfig()
+        assert cfg.mode == "compute-only"
+        assert cfg.image == "ghcr.io/brikerman/agno-harness-sandbox:latest"
+        assert cfg.python_bin == "/opt/analytics-venv/bin/python"
+        assert cfg.providers == []
+        assert cfg.allowed_endpoints == []
+        assert cfg.allow_dynamic_egress == "off"
+        assert tuple(cfg.preinstalled_packages) == DEFAULT_PREINSTALLED_PACKAGES
+
+    def test_compute_only_rejects_providers_endpoints_or_dynamic_egress(self) -> None:
+        with pytest.raises(ValidationError, match="compute-only"):
+            SandboxConfig(mode="compute-only", providers=["my-api"])
+
+        with pytest.raises(ValidationError, match="compute-only"):
+            SandboxConfig(
+                mode="compute-only",
+                allowed_endpoints=[EndpointRule(host="api.example.com")],
+            )
+
+        with pytest.raises(ValidationError, match="compute-only"):
+            SandboxConfig(mode="compute-only", allow_dynamic_egress="hitl")
+
+        with pytest.raises(ValidationError, match="compute-only"):
+            SandboxConfig(mode="compute-only", allow_dynamic_egress="auto")
+
+    def test_scoped_egress_accepts_rules_and_providers(self) -> None:
+        cfg = SandboxConfig(
+            mode="scoped-egress",
+            providers=["analytics-api"],
+            allowed_endpoints=[
+                EndpointRule(host="API.Example.com", port=443, access="read-only"),
+                EndpointRule(host="*.data.example.org", port=8443, access="full"),
+            ],
+            allow_dynamic_egress="hitl",
+        )
+        assert cfg.allowed_endpoints[0].host == "api.example.com"
+        assert cfg.allowed_endpoints[1].host == "*.data.example.org"
+
+    @pytest.mark.parametrize(
+        "bad_host",
+        [
+            "",
+            "*",
+            "*.*",
+            "*.com",
+            "api.*.example.com",
+            "https://api.example.com",
+            "api.example.com/v1",
+            "api.example.com:443",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "-bad.example.com",
+            "bad-.example.com",
+            "example..com",
+        ],
+    )
+    def test_endpoint_rule_rejects_invalid_and_wildcard_hosts(self, bad_host: str) -> None:
+        with pytest.raises(ValidationError):
+            EndpointRule(host=bad_host)
+
+    def test_extra_fields_forbidden(self) -> None:
+        with pytest.raises(ValidationError):
+            SandboxConfig.model_validate({"unknown_field": True})
+        with pytest.raises(ValidationError):
+            EndpointRule.model_validate({"host": "api.example.com", "extra_key": 1})
+
+
+# ── 2. Naming & path traversal defense ───────────────────────────────────
+
+
+class TestNamingAndPaths:
+    def test_make_sandbox_name_deterministic_and_within_grpc_limit(self) -> None:
+        name1 = make_sandbox_name("ah", "user@example.com", "very-long-thread-identifier-123456789")
+        name2 = make_sandbox_name("ah", "user@example.com", "very-long-thread-identifier-123456789")
+        assert name1 == name2
+        assert name1.startswith("sb-")
+        assert len(name1) == 15
+        assert len(name1) <= MAX_SANDBOX_NAME_LENGTH
+        assert all(ch in "0123456789abcdef-" for ch in name1[3:])
+
+        # Boundary collision test
+        assert make_sandbox_name("ah", "a:b", "c") != make_sandbox_name("ah", "a", "b:c")
+
+    def test_validate_sandbox_subpath_valid_paths(self) -> None:
+        assert (
+            validate_sandbox_subpath("chart.png", "/sandbox/outputs")
+            == "/sandbox/outputs/chart.png"
+        )
+        assert (
+            validate_sandbox_subpath("/sandbox/outputs/sub/./chart.png", "/sandbox/outputs/")
+            == "/sandbox/outputs/sub/chart.png"
+        )
+        assert (
+            validate_sandbox_subpath("/sandbox/outputs", "/sandbox/outputs", allow_root=True)
+            == "/sandbox/outputs"
+        )
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "",
+            "   ",
+            "/sandbox/outputs",
+            ".",
+            "/etc/passwd",
+            "/sandbox/data/secret.csv",
+            "/sandbox/outputs/../data/secret.csv",
+            "../data/secret.csv",
+            "/sandbox/outputs_evil/file.png",
+            "file\x00.png",
+            "sub\\..\\secret.csv",
+        ],
+    )
+    def test_validate_sandbox_subpath_blocks_escapes(self, bad_path: str) -> None:
+        with pytest.raises(ValueError):
+            validate_sandbox_subpath(bad_path, "/sandbox/outputs")
+
+
+# ── 3. EgressGuard SSRF blocking ─────────────────────────────────────────
+
+
+class TestEgressGuard:
+    @pytest.mark.parametrize(
+        "bad_host",
+        [
+            "",
+            "127.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "*.example.com",
+            "https://api.example.com",
+            "api.example.com:443",
+            "api.example.com/path",
+            "localhost",
+            "redis",
+            "printer.local",
+            "db.internal",
+            "router.lan",
+            "nas.home",
+            "hr.corp",
+            "1.0.0.127.in-addr.arpa",
+        ],
+    )
+    async def test_blocks_invalid_and_internal_hostnames(self, bad_host: str) -> None:
+        called = False
+
+        async def _resolver(host: str, port: int) -> list[str]:
+            nonlocal called
+            called = True
+            return ["93.184.216.34"]
+
+        guard = EgressGuard(resolver=_resolver)
+        with pytest.raises(ValueError):
+            await guard.validate_host(bad_host)
+        assert not called
+
+    @pytest.mark.parametrize(
+        "blocked_ips",
+        [
+            ["10.0.0.1"],
+            ["172.16.5.4"],
+            ["192.168.1.10"],
+            ["127.0.0.1"],
+            ["::1"],
+            ["169.254.169.254"],
+            ["fe80::1"],
+            ["100.64.0.1"],
+            ["100.127.255.254"],
+            ["fc00::1"],
+            ["224.0.0.1"],
+            ["0.0.0.0"],
+            ["::ffff:127.0.0.1"],
+            ["::ffff:169.254.169.254"],
+            # Mixed public + private must fail closed!
+            ["93.184.216.34", "10.0.0.5"],
+        ],
+    )
+    async def test_blocks_non_public_resolved_ips(self, blocked_ips: list[str]) -> None:
+        async def _resolver(host: str, port: int) -> list[str]:
+            return blocked_ips
+
+        guard = EgressGuard(resolver=_resolver)
+        with pytest.raises(ValueError):
+            await guard.validate_host("rebind.example.com")
+
+    async def test_allows_public_host_and_enforces_optional_allowlist(self) -> None:
+        async def _resolver(host: str, port: int) -> list[str]:
+            return ["140.82.121.6", "2606:50c0:8000::153"]
+
+        guard = EgressGuard(resolver=_resolver)
+        assert await guard.validate_host("API.GitHub.com") == "api.github.com"
+
+        restricted = EgressGuard(
+            allowed_domains=["*.github.com", "pypi.org"],
+            resolver=_resolver,
+        )
+        assert await restricted.validate_host("api.github.com") == "api.github.com"
+        assert await restricted.validate_host("pypi.org") == "pypi.org"
+        with pytest.raises(ValueError, match="allowed_domains"):
+            await restricted.validate_host("example.com")
+
+
+# ── 4. SandboxSessionManager lifecycle ───────────────────────────────────
+
+
+class TestSandboxSessionManager:
+    async def test_create_reuse_idle_stop_wake_and_cleanup(self, tmp_path: Path) -> None:
+        now = 100.0
+        backend = FakeSandboxBackend()
+        cfg = SandboxConfig(idle_stop_seconds=60)
+        mgr = SandboxSessionManager(cfg, backend, clock=lambda: now)
+
+        scope = make_run_scope(thread_id="thread-42", run_id="r1", user_id="alice")
+        with bind_scope(scope):
+            name = await mgr.ensure_ready()
+            assert name == make_sandbox_name("ah", "alice", "thread-42")
+            assert backend.states[name] == "running"
+
+            # Reuse does not re-create
+            name_again = await mgr.ensure_ready()
+            assert name_again == name
+            assert [c[0] for c in backend.calls].count("create_sandbox") == 1
+
+            # Stage local file into /sandbox/data
+            csv_file = tmp_path / "sales.csv"
+            csv_file.write_text("a,b\n1,2\n", encoding="utf-8")
+            staged = await mgr.stage_file(csv_file)
+            assert staged == "/sandbox/data/sales.csv"
+            assert backend.files[name]["/sandbox/data/sales.csv"] == b"a,b\n1,2\n"
+
+            # Not idle yet
+            now = 150.0
+            assert await mgr.stop_idle_sandboxes() == []
+
+            # Past idle_stop_seconds -> stops sandbox
+            now = 170.0
+            stopped = await mgr.stop_idle_sandboxes()
+            assert stopped == [name]
+            assert backend.states[name] == "stopped"
+
+            # Next ensure_ready wakes the stopped sandbox via start_sandbox
+            woke = await mgr.ensure_ready()
+            assert woke == name
+            assert backend.states[name] == "running"
+            assert [c[0] for c in backend.calls].count("start_sandbox") == 1
+
+            # Cleanup all deletes tracked sandboxes
+            deleted = await mgr.cleanup_all()
+            assert deleted == [name]
+            assert name not in backend.states
+
+    async def test_concurrent_ensure_ready_creates_only_once(self) -> None:
+        backend = FakeSandboxBackend()
+        backend.create_delay = 0.05
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+
+        names = await asyncio.gather(
+            mgr.ensure_ready(user_id="u1", thread_id="t1"),
+            mgr.ensure_ready(user_id="u1", thread_id="t1"),
+            mgr.ensure_ready(user_id="u1", thread_id="t1"),
+        )
+        assert len(set(names)) == 1
+        assert [c[0] for c in backend.calls].count("create_sandbox") == 1
+
+    async def test_reaper_task_stops_idle_and_shuts_down(self) -> None:
+        now = 10.0
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(idle_stop_seconds=5), backend, clock=lambda: now)
+        name = await mgr.ensure_ready(user_id="u", thread_id="t")
+
+        now = 20.0
+        task = mgr.start_reaper(interval_seconds=0.02)
+        await asyncio.sleep(0.06)
+        await mgr.stop_reaper()
+        assert task.done()
+        assert backend.states[name] == "stopped"
+
+
+# ── 5. OpenShellSandboxToolkit & SandboxBridgeModule ─────────────────────
+
+
+class TestToolkitAndBridgeModule:
+    async def test_run_python_emits_progress_and_returns_hints(self) -> None:
+        backend = FakeSandboxBackend()
+        backend.emit_heartbeats = [(12.0, "running (12s elapsed)")]
+        backend.next_exec_result = ExecResult(
+            exit_code=124,
+            stdout="partial",
+            stderr="timeout",
+            elapsed_seconds=120.0,
+            truncated=True,
+            recovery_hint="Narrow the date range.",
+        )
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        toolkit = OpenShellSandboxToolkit(mgr)
+
+        # stage_file must not be registered as an LLM tool
+        assert "stage_file" not in toolkit.functions
+        assert "stage_file" not in toolkit.async_functions
+        assert set(toolkit.async_functions) == {
+            "run_python",
+            "list_sandbox_files",
+            "export_artifact",
+        }
+
+        channel = SideChannel()
+        scope = make_run_scope(thread_id="t1", run_id="r1", user_id="u1")
+        with bind_scope(scope), bind_channel(channel):
+            raw = await toolkit.run_python("print(1)", purpose="Compute rollup")
+
+        parsed = json.loads(raw)
+        assert parsed["status"] == "error"
+        assert parsed["exit_code"] == 124
+        assert parsed["truncated"] is True
+        assert parsed["recovery_hint"] == "Narrow the date range."
+
+        items = channel.drain_nowait()
+        assert [it.event_name for it in items] == [
+            EVENT_SANDBOX_EXEC_STARTED,
+            EVENT_SANDBOX_EXEC_HEARTBEAT,
+            EVENT_SANDBOX_EXEC_FINISHED,
+        ]
+
+        # Feed side-channel items through SandboxBridgeModule
+        module = SandboxBridgeModule()
+        emitted: list[CustomEvent] = []
+        for it in items:
+            assert module.claims_item(it)
+            async for ev in module.stage_item(it, scope, convert=lambda _c, _s: iter(())):
+                assert isinstance(ev, CustomEvent)
+                emitted.append(ev)
+
+        assert [ev.name for ev in emitted] == [
+            EVENT_SANDBOX_EXEC_STARTED,
+            EVENT_SANDBOX_EXEC_HEARTBEAT,
+            EVENT_SANDBOX_EXEC_FINISHED,
+        ]
+        assert module.data(scope)["counts"]["exec_started"] == 1
+        assert module.data(scope)["counts"]["exec_heartbeats"] == 1
+        assert module.data(scope)["counts"]["exec_finished"] == 1
+
+    async def test_bridge_module_closes_interrupted_exec_and_registers_cleanly(self) -> None:
+        runtime = AgentRuntime(agent=FakeAgent([run_completed()]))
+        module = SandboxBridgeModule()
+        runtime.register_module(module)
+        assert any(m.name == "sandbox" for m in runtime.modules)
+        assert ModuleRegistry([module]).owner_of("sandbox.exec.started") is module
+
+        scope = make_run_scope(thread_id="t2", run_id="r2")
+        started = SandboxProgressEvent(
+            event_name=EVENT_SANDBOX_EXEC_STARTED,
+            payload={"execId": "exec-abc", "sandbox": "sb-1234567890ab", "purpose": "long run"},
+        )
+        _ = [e async for e in module.stage_item(started, scope, convert=lambda _c, _s: iter(()))]
+        closing = [e async for e in module.on_run_finish(scope, error=True)]
+        assert len(closing) == 1
+        assert isinstance(closing[0], CustomEvent)
+        assert closing[0].name == EVENT_SANDBOX_EXEC_FINISHED
+        assert closing[0].value["execId"] == "exec-abc"
+        assert closing[0].value["interrupted"] is True
+
+    async def test_list_and_export_artifact_enforce_outputs_boundary(self, tmp_path: Path) -> None:
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        toolkit = OpenShellSandboxToolkit(mgr, artifact_root_dir=tmp_path)
+
+        scope = make_run_scope(thread_id="t3", run_id="r3", user_id="u3")
+        channel = SideChannel()
+        with bind_scope(scope), bind_channel(channel):
+            src_csv = tmp_path / "raw.csv"
+            src_csv.write_text("x\n1\n", encoding="utf-8")
+            staged = await toolkit.stage_file(src_csv)
+            assert staged == "/sandbox/data/raw.csv"
+
+            sb_name = mgr.sandbox_name()
+            backend.files[sb_name]["/sandbox/outputs/report.png"] = b"\x89PNG\r\n\x1a\n"
+
+            listed = json.loads(await toolkit.list_sandbox_files("all"))
+            assert len(listed["files"]["data"]) == 1
+            assert len(listed["files"]["outputs"]) == 1
+
+            # Blocked: trying to export from /sandbox/data or traversal
+            err_data = json.loads(await toolkit.export_artifact("/sandbox/data/raw.csv"))
+            assert err_data["status"] == "error"
+            err_trav = json.loads(await toolkit.export_artifact("../data/raw.csv"))
+            assert err_trav["status"] == "error"
+            err_name = json.loads(
+                await toolkit.export_artifact("/sandbox/outputs/report.png", filename="../evil.png")
+            )
+            assert err_name["status"] == "error"
+
+            # Allowed: export from /sandbox/outputs
+            ok = json.loads(await toolkit.export_artifact("/sandbox/outputs/report.png"))
+            assert ok["status"] == "success"
+            assert (tmp_path / "report.png").read_bytes() == b"\x89PNG\r\n\x1a\n"
+
+        exported_events = channel.drain_nowait()
+        assert len(exported_events) == 1
+        assert exported_events[0].event_name == EVENT_SANDBOX_ARTIFACT_EXPORTED
+        assert exported_events[0].payload["filename"] == "report.png"
+
+    async def test_request_egress_domain_modes_hitl_auto_off(self) -> None:
+        backend = FakeSandboxBackend()
+
+        # off -> not registered
+        cfg_off = SandboxConfig(mode="scoped-egress", allow_dynamic_egress="off")
+        tk_off = OpenShellSandboxToolkit(SandboxSessionManager(cfg_off, backend))
+        assert "request_egress_domain" not in tk_off.async_functions
+
+        # hitl -> registered with requires_confirmation=True
+        cfg_hitl = SandboxConfig(mode="scoped-egress", allow_dynamic_egress="hitl")
+        tk_hitl = OpenShellSandboxToolkit(SandboxSessionManager(cfg_hitl, backend))
+        assert "request_egress_domain" in tk_hitl.async_functions
+        assert tk_hitl.async_functions["request_egress_domain"].requires_confirmation is True
+
+        # auto -> registered with requires_confirmation=False
+        async def _resolver(host: str, port: int) -> list[str]:
+            if host == "public.example.com":
+                return ["93.184.216.34"]
+            return ["169.254.169.254"]
+
+        cfg_auto = SandboxConfig(mode="scoped-egress", allow_dynamic_egress="auto")
+        tk_auto = OpenShellSandboxToolkit(
+            SandboxSessionManager(cfg_auto, backend),
+            egress_guard=EgressGuard(resolver=_resolver),
+        )
+        assert "request_egress_domain" in tk_auto.async_functions
+        assert tk_auto.async_functions["request_egress_domain"].requires_confirmation is False
+
+        channel = SideChannel()
+        with bind_channel(channel):
+            blocked = json.loads(
+                await tk_auto.request_egress_domain("metadata.example.com", "should fail")
+            )
+            assert blocked["status"] == "error"
+            assert backend.egress_added == []
+
+            allowed = json.loads(
+                await tk_auto.request_egress_domain("public.example.com", "fetch docs")
+            )
+            assert allowed["status"] == "success"
+            assert len(backend.egress_added) == 1
+            assert backend.egress_added[0][1:3] == ("public.example.com", 443)
+
+        events = channel.drain_nowait()
+        assert len(events) == 1
+        assert events[0].event_name == EVENT_SANDBOX_EGRESS_UPDATED
+        assert events[0].payload["host"] == "public.example.com"
+
+
+# ── 6. OpenShellBackend policy YAML, CLI args, stream exec, lifecycle ────
+
+
+class TestOpenShellBackend:
+    def test_render_policy_yaml_compute_only_and_scoped_egress(self) -> None:
+        compute_yaml = render_policy_yaml(SandboxConfig())
+        parsed_compute = yaml.safe_load(compute_yaml)
+        assert parsed_compute["version"] == 1
+        assert parsed_compute["network_policies"] == {}
+        assert "/opt/analytics-venv" in parsed_compute["filesystem_policy"]["read_only"]
+        assert "/sandbox" in parsed_compute["filesystem_policy"]["read_write"]
+
+        scoped_cfg = SandboxConfig(
+            mode="scoped-egress",
+            allowed_endpoints=[
+                EndpointRule(host="api.example.com", port=443, protocol="rest", access="read-only"),
+            ],
+        )
+        scoped_yaml = render_policy_yaml(scoped_cfg)
+        parsed_scoped = yaml.safe_load(scoped_yaml)
+        rule = parsed_scoped["network_policies"]["scoped_egress"]
+        assert rule["endpoints"][0]["host"] == "api.example.com"
+        assert rule["endpoints"][0]["access"] == "read-only"
+        assert any(b["path"] == "/opt/analytics-venv/bin/python" for b in rule["binaries"])
+
+    def test_cli_arg_builders(self) -> None:
+        backend = OpenShellBackend()
+        cfg = SandboxConfig(
+            mode="scoped-egress",
+            workspace="prod-ws",
+            cpu="4",
+            memory="4Gi",
+            providers=["analytics-api", "other-api"],
+        )
+        create_args = backend.build_create_cli_args(
+            "sb-0123456789ab", cfg, Path("/tmp/policy.yaml")
+        )
+        assert create_args == [
+            "openshell",
+            "sandbox",
+            "create",
+            "--name",
+            "sb-0123456789ab",
+            "--workspace",
+            "prod-ws",
+            "--from",
+            "ghcr.io/brikerman/agno-harness-sandbox:latest",
+            "--cpu",
+            "4",
+            "--memory",
+            "4Gi",
+            "--provider",
+            "analytics-api",
+            "--provider",
+            "other-api",
+            "--policy",
+            "/tmp/policy.yaml",
+        ]
+
+        update_args = backend.build_policy_update_cli_args(
+            "sb-0123456789ab", "api.github.com", port=443, workspace="prod-ws"
+        )
+        assert update_args == [
+            "openshell",
+            "policy",
+            "update",
+            "sb-0123456789ab",
+            "--workspace",
+            "prod-ws",
+            "--add-endpoint",
+            "api.github.com:443:read-only:rest:enforce",
+            "--wait",
+        ]
+
+    async def test_create_sandbox_with_cpu_memory_cleans_up_temp_policy(self) -> None:
+        seen_policy_path: Path | None = None
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.waited: list[str] = []
+
+            def wait_ready(
+                self, name: str, *, workspace: str, timeout_seconds: float = 300.0
+            ) -> None:
+                self.waited.append(f"{workspace}/{name}")
+
+        fake_client = _FakeClient()
+        backend = OpenShellBackend(client=fake_client)
+
+        async def _fake_run_cli(
+            args: list[str], *, timeout_seconds: float | None = 120.0
+        ) -> tuple[int, str, str]:
+            nonlocal seen_policy_path
+            idx = args.index("--policy") + 1
+            seen_policy_path = Path(args[idx])
+            assert seen_policy_path.is_file()
+            return 0, "created", ""
+
+        with patch("agno_harness.sandbox.openshell_backend._run_cli", side_effect=_fake_run_cli):
+            await backend.create_sandbox("sb-abcdef012345", SandboxConfig(cpu="2", memory="2Gi"))
+
+        assert seen_policy_path is not None
+        assert not seen_policy_path.exists()
+        assert fake_client.waited == ["default/sb-abcdef012345"]
+
+    async def test_delete_sandbox_always_calls_wait_deleted(self) -> None:
+        order: list[str] = []
+
+        class _FakeClient:
+            def delete(self, name: str, *, workspace: str, allow_missing: bool = False) -> None:
+                order.append(f"delete:{workspace}/{name}:{allow_missing}")
+
+            def wait_deleted(
+                self, name: str, *, workspace: str, timeout_seconds: float = 60.0
+            ) -> None:
+                order.append(f"wait_deleted:{workspace}/{name}")
+
+        backend = OpenShellBackend(client=_FakeClient())
+        await backend.delete_sandbox("sb-abcdef012345", workspace="ws1")
+        assert order == [
+            "delete:ws1/sb-abcdef012345:True",
+            "wait_deleted:ws1/sb-abcdef012345",
+        ]
+
+    async def test_exec_python_heartbeat_truncation_and_recovery_hints(self) -> None:
+        @dataclass
+        class _Chunk:
+            stream: str
+            data: bytes
+
+        @dataclass
+        class _Final:
+            exit_code: int
+            stdout: str = ""
+            stderr: str = ""
+
+        class _FakeClient:
+            def exec_stream(self, sandbox: str, command: list[str], **kwargs: Any):
+                time.sleep(0.08)
+                yield _Chunk("stdout", b"A" * 500)
+                yield _Chunk("stderr", b"HTTP 429 Too Many Requests")
+                yield _Final(exit_code=1)
+
+        backend = OpenShellBackend(client=_FakeClient())
+        heartbeats: list[tuple[float, str]] = []
+
+        result = await backend.exec_python(
+            "sb-abcdef012345",
+            "print('hi')",
+            workspace="default",
+            python_bin="/opt/analytics-venv/bin/python",
+            timeout_seconds=10,
+            max_output_bytes=256,
+            heartbeat_interval_seconds=0,  # fire heartbeat immediately during sleep
+            on_heartbeat=lambda elapsed, status: heartbeats.append((elapsed, status)),
+        )
+        assert result.exit_code == 1
+        assert result.truncated is True
+        assert result.recovery_hint is not None
+        assert "429" in result.recovery_hint
+        assert len(heartbeats) >= 1
+
+    def test_detect_recovery_hint_cases(self) -> None:
+        hint_timeout = detect_recovery_hint(124, "", "", timed_out=True)
+        assert hint_timeout is not None and "timed out" in hint_timeout.lower()
+
+        hint_429 = detect_recovery_hint(1, "", "429 Too Many Requests")
+        assert hint_429 is not None and "429" in hint_429
+
+        hint_401 = detect_recovery_hint(1, "", "401 Unauthorized")
+        assert hint_401 is not None and "401/403" in hint_401 and "US or EU" in hint_401
+
+        assert detect_recovery_hint(0, "all good", "") is None
+
+    async def test_preflight_check_reports_status(self) -> None:
+        class _FakeClient:
+            def health(self) -> Any:
+                return SimpleNamespace(status=1, version="0.1.14")
+
+        fake_openshell = SimpleNamespace(__version__="0.1.14")
+        backend = OpenShellBackend(client=_FakeClient())
+
+        cli_mock = AsyncMock(
+            side_effect=[
+                (0, "openshell 0.1.14", ""),
+                (0, "[{}]", ""),
+            ]
+        )
+        with (
+            patch("agno_harness.sandbox.openshell_backend._run_cli", cli_mock),
+            patch(
+                "agno_harness.sandbox.openshell_backend._import_openshell",
+                return_value=fake_openshell,
+            ),
+        ):
+            report = await backend.preflight_check(SandboxConfig())
+
+        assert report.ok is True
+        assert report.cli_version == "openshell 0.1.14"
+        assert report.sdk_version == "0.1.14"
+        assert report.gateway_version == "0.1.14"
+        assert report.image_present is True
+        assert report.errors == []
+
+
+# ── 7. Instructions & Dockerfile sanity ──────────────────────────────────
+
+
+class TestInstructionsAndArtifacts:
+    def test_instructions_cover_two_phase_sop_and_mode(self) -> None:
+        compute_text = build_sandbox_instructions(SandboxConfig(mode="compute-only"))
+        assert "compute-only" in compute_text
+        assert "/sandbox/data" in compute_text
+        assert "/sandbox/outputs" in compute_text
+        assert "manifest.json" in compute_text
+        assert "pd.to_datetime" in compute_text
+        assert "list_sandbox_files" in compute_text
+        assert "pip" in compute_text
+
+        egress_text = build_sandbox_instructions(
+            SandboxConfig(
+                mode="scoped-egress",
+                providers=["analytics-api"],
+                allowed_endpoints=[EndpointRule(host="api.example.com")],
+                allow_dynamic_egress="hitl",
+            )
+        )
+        assert "scoped-egress" in egress_text
+        assert "api.example.com:443" in egress_text
+        assert "request_egress_domain" in egress_text
+
+    def test_dockerfile_includes_all_default_packages_and_runtime_hardening(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        dockerfile = (repo_root / "resources/templates/sandbox/Dockerfile.analytics").read_text(
+            encoding="utf-8"
+        )
+        for pkg in DEFAULT_PREINSTALLED_PACKAGES:
+            assert pkg in dockerfile, f"Missing {pkg!r} in Dockerfile.analytics"
+        assert "ghcr.io/astral-sh/uv:0.7" in dockerfile
+        assert "nvcr.io/nvidia/base/ubuntu:24.04" in dockerfile
+        assert "fonts-wqy-zenhei" in dockerfile
+        assert "MPLBACKEND=Agg" in dockerfile
+        assert "/opt/analytics-venv/PACKAGES.txt" in dockerfile
+
+        # Final runtime stage must not copy uv into the runtime image
+        runtime_stage = dockerfile.split("AS runtime", maxsplit=1)[1]
+        assert "uv-bin" not in runtime_stage
+        assert "/usr/local/bin/uv" not in runtime_stage
