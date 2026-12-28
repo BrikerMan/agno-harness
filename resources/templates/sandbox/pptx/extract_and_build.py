@@ -36,9 +36,10 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image, ImageDraw, ImageOps
+if TYPE_CHECKING:
+    from PIL import Image as PILImage
 
 _NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -549,7 +550,9 @@ def _apply_native_gradients(pptx_path: Path, patches: dict[str, str]) -> int:
     return patched
 
 
-def _load_pil_image(src: str, html_dir: Path) -> Image.Image | None:
+def _load_pil_image(src: str, html_dir: Path) -> PILImage.Image | None:
+    from PIL import Image
+
     if not src:
         return None
     if src.startswith("data:image/"):
@@ -588,7 +591,33 @@ def _object_position_centering(pos_str: str) -> tuple[float, float]:
     return x_c, y_c
 
 
+_MAX_IMAGE_LONG_EDGE_PX = 1920
+
+
+def _compute_crop_size(
+    raw_w: float,
+    raw_h: float,
+    *,
+    max_long_edge: int = _MAX_IMAGE_LONG_EDGE_PX,
+) -> tuple[int, int, float]:
+    w = max(1.0, float(raw_w))
+    h = max(1.0, float(raw_h))
+    scale = 2.0
+    if max(w, h) * scale > max_long_edge:
+        scale = max_long_edge / max(w, h)
+    return max(1, int(round(w * scale))), max(1, int(round(h * scale))), scale
+
+
+def _is_opaque_image(img: Any) -> bool:
+    if getattr(img, "mode", None) not in ("RGBA", "LA"):
+        return True
+    extrema = img.getchannel("A").getextrema()
+    return isinstance(extrema, tuple) and int(extrema[0]) >= 255
+
+
 def _crop_images(layout: dict[str, Any], html_dir: Path, work_dir: Path) -> None:
+    from PIL import Image, ImageDraw, ImageOps
+
     counter = 0
     for slide in layout.get("slides", []):
         for el in slide.get("elements", []):
@@ -598,9 +627,10 @@ def _crop_images(layout: dict[str, Any], html_dir: Path, work_dir: Path) -> None
             if img is None:
                 continue
             img = img.convert("RGBA")
-            scale = 2
-            target_w = max(1, int(round(float(el.get("w", 100)) * scale)))
-            target_h = max(1, int(round(float(el.get("h", 100)) * scale)))
+            target_w, target_h, scale = _compute_crop_size(
+                float(el.get("w", 100)),
+                float(el.get("h", 100)),
+            )
             fit = str(el.get("objectFit", "cover")).lower()
             centering = _object_position_centering(str(el.get("objectPosition", "50% 50%")))
 
@@ -626,9 +656,13 @@ def _crop_images(layout: dict[str, Any], html_dir: Path, work_dir: Path) -> None
                 combined = Image.composite(alpha, Image.new("L", (target_w, target_h), 0), mask)
                 out_img.putalpha(combined)
 
-            out_file = work_dir / f"cropped_{counter}.png"
+            if radius_px <= 0 and _is_opaque_image(out_img):
+                out_file = work_dir / f"cropped_{counter}.jpg"
+                out_img.convert("RGB").save(out_file, format="JPEG", quality=88, optimize=True)
+            else:
+                out_file = work_dir / f"cropped_{counter}.png"
+                out_img.save(out_file, format="PNG", optimize=True)
             counter += 1
-            out_img.save(out_file, format="PNG")
             el["croppedPath"] = str(out_file)
 
 
