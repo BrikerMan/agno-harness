@@ -388,6 +388,7 @@ class OpenShellSandboxToolkit(Toolkit):
             normalized_host,
             port=443,
             workspace=self.config.workspace,
+            binaries=self.config.binaries,
         )
         self.session_manager.touch(sandbox_name)
 

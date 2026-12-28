@@ -144,7 +144,15 @@ class SandboxConfig(BaseModel):
     exec_timeout_seconds: int = Field(default=120, ge=1)
     max_output_bytes: int = Field(default=32_768, ge=256)
     read_only_paths: list[str] = Field(
-        default_factory=lambda: ["/usr", "/lib", "/etc", "/bin", "/opt/analytics-venv"]
+        default_factory=lambda: [
+            "/usr",
+            "/lib",
+            "/etc",
+            "/bin",
+            "/proc",
+            "/sys/fs/cgroup",
+            "/opt/analytics-venv",
+        ]
     )
     read_write_paths: list[str] = Field(default_factory=lambda: ["/tmp", "/sandbox"])
     providers: list[str] = Field(default_factory=list)

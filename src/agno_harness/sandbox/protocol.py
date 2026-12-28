@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
@@ -113,6 +113,7 @@ class SandboxBackend(Protocol):
         *,
         port: int = 443,
         workspace: str,
+        binaries: Sequence[str] | None = None,
     ) -> None: ...
 
 

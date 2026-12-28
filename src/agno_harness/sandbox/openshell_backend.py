@@ -10,6 +10,7 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -108,7 +109,6 @@ def render_policy_yaml(config: SandboxConfig) -> str:
                     f"      - host: {json.dumps(rule.host)}",
                     f"        port: {rule.port}",
                     f"        protocol: {json.dumps(rule.protocol)}",
-                    "        tls: terminate",
                     f"        enforcement: {json.dumps(rule.enforcement)}",
                     f"        access: {json.dumps(rule.access)}",
                 ]
@@ -298,9 +298,10 @@ class OpenShellBackend:
         *,
         port: int = 443,
         workspace: str,
+        binaries: Sequence[str] | None = None,
     ) -> list[str]:
         """Build the ``openshell policy update`` CLI command for read-only egress."""
-        return [
+        args = [
             self.cli_bin,
             "policy",
             "update",
@@ -309,8 +310,11 @@ class OpenShellBackend:
             workspace,
             "--add-endpoint",
             f"{host}:{port}:read-only:rest:enforce",
-            "--wait",
         ]
+        for binary in binaries or ():
+            args.extend(["--binary", binary])
+        args.append("--wait")
+        return args
 
     def _build_sdk_spec(self, config: SandboxConfig) -> Any:
         openshell = _import_openshell()
@@ -337,7 +341,6 @@ class OpenShellBackend:
                 ep_msg.host = ep.host
                 ep_msg.port = ep.port
                 ep_msg.protocol = ep.protocol
-                ep_msg.tls = 2  # NETWORK_TLS_MODE_TERMINATE
                 ep_msg.enforcement = 1 if ep.enforcement == "enforce" else 2
                 ep_msg.access = 1 if ep.access == "read-only" else 3
             for binary in config.binaries:
@@ -711,8 +714,15 @@ class OpenShellBackend:
         *,
         port: int = 443,
         workspace: str,
+        binaries: Sequence[str] | None = None,
     ) -> None:
-        args = self.build_policy_update_cli_args(name, host, port=port, workspace=workspace)
+        args = self.build_policy_update_cli_args(
+            name,
+            host,
+            port=port,
+            workspace=workspace,
+            binaries=binaries,
+        )
         rc, out, err = await _run_cli(args, timeout_seconds=120.0)
         if rc != 0:
             raise RuntimeError(f"openshell policy update failed (exit {rc}): {err or out}")

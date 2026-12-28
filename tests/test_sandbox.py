@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,7 +61,7 @@ class FakeSandboxBackend:
     def __init__(self) -> None:
         self.states: dict[str, SandboxState] = {}
         self.files: dict[str, dict[str, bytes]] = {}
-        self.egress_added: list[tuple[str, str, int, str]] = []
+        self.egress_added: list[tuple[str, str, int, str, tuple[str, ...]]] = []
         self.calls: list[tuple[str, Any]] = []
         self.create_delay: float = 0.0
         self.next_exec_result: ExecResult | None = None
@@ -179,9 +180,11 @@ class FakeSandboxBackend:
         *,
         port: int = 443,
         workspace: str,
+        binaries: Sequence[str] | None = None,
     ) -> None:
-        self.calls.append(("add_egress_endpoint", (name, host, port, workspace)))
-        self.egress_added.append((name, host, port, workspace))
+        bin_tuple = tuple(binaries or ())
+        self.calls.append(("add_egress_endpoint", (name, host, port, workspace, bin_tuple)))
+        self.egress_added.append((name, host, port, workspace, bin_tuple))
 
 
 # ── 1. Config & EndpointRule validation ──────────────────────────────────
@@ -196,6 +199,8 @@ class TestSandboxConfig:
         assert cfg.providers == []
         assert cfg.allowed_endpoints == []
         assert cfg.allow_dynamic_egress == "off"
+        assert "/proc" in cfg.read_only_paths
+        assert "/sys/fs/cgroup" in cfg.read_only_paths
         assert tuple(cfg.preinstalled_packages) == DEFAULT_PREINSTALLED_PACKAGES
 
     def test_compute_only_rejects_providers_endpoints_or_dynamic_egress(self) -> None:
@@ -634,6 +639,7 @@ class TestToolkitAndBridgeModule:
             assert allowed["status"] == "success"
             assert len(backend.egress_added) == 1
             assert backend.egress_added[0][1:3] == ("public.example.com", 443)
+            assert backend.egress_added[0][4] == tuple(cfg_auto.binaries)
 
         events = channel.drain_nowait()
         assert len(events) == 1
@@ -664,6 +670,8 @@ class TestOpenShellBackend:
         rule = parsed_scoped["network_policies"]["scoped_egress"]
         assert rule["endpoints"][0]["host"] == "api.example.com"
         assert rule["endpoints"][0]["access"] == "read-only"
+        assert "tls" not in rule["endpoints"][0]
+        assert "tls: terminate" not in scoped_yaml
         assert any(b["path"] == "/opt/analytics-venv/bin/python" for b in rule["binaries"])
 
     def test_cli_arg_builders(self) -> None:
@@ -701,7 +709,11 @@ class TestOpenShellBackend:
         ]
 
         update_args = backend.build_policy_update_cli_args(
-            "sb-0123456789ab", "api.github.com", port=443, workspace="prod-ws"
+            "sb-0123456789ab",
+            "api.github.com",
+            port=443,
+            workspace="prod-ws",
+            binaries=cfg.binaries,
         )
         assert update_args == [
             "openshell",
@@ -712,6 +724,12 @@ class TestOpenShellBackend:
             "prod-ws",
             "--add-endpoint",
             "api.github.com:443:read-only:rest:enforce",
+            "--binary",
+            "/opt/analytics-venv/bin/python",
+            "--binary",
+            "/usr/bin/python3.12",
+            "--binary",
+            "/usr/bin/python3",
             "--wait",
         ]
 
@@ -857,6 +875,7 @@ class TestInstructionsAndArtifacts:
         assert "/sandbox/outputs" in compute_text
         assert "manifest.json" in compute_text
         assert "pd.to_datetime" in compute_text
+        assert ".fetchall()" in compute_text
         assert "list_sandbox_files" in compute_text
         assert "pip" in compute_text
 
@@ -881,6 +900,8 @@ class TestInstructionsAndArtifacts:
             assert pkg in dockerfile, f"Missing {pkg!r} in Dockerfile.analytics"
         assert "ghcr.io/astral-sh/uv:0.7" in dockerfile
         assert "nvcr.io/nvidia/base/ubuntu:24.04" in dockerfile
+        assert "# syntax=" not in dockerfile
+        assert "--no-seed" not in dockerfile
         assert "fonts-wqy-zenhei" in dockerfile
         assert "MPLBACKEND=Agg" in dockerfile
         assert "/opt/analytics-venv/PACKAGES.txt" in dockerfile

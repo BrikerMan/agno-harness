@@ -64,6 +64,7 @@ def build_sandbox_instructions(config: SandboxConfig) -> str:
             "Print only compact summary tables/JSON to stdout so output stays well within truncation limits.",
             "2. **Phase 2 — Resilient Analysis & Export**: Write analysis code against the verified schema from `manifest.json` "
             "(always parse timestamps defensively with `pd.to_datetime(..., errors='coerce')`, handle missing values explicitly, and guard divisions by zero). "
+            "Note that DuckDB 2.x removed `Relation.fetchone()`; prefer `.fetchall()`, `.limit(1).fetchall()`, or `.df()`. "
             f"Write final charts, spreadsheets, or reports to `{config.outputs_dir}/`, then call `export_artifact` to deliver each artifact to the user.",
             "3. **Follow-up Turns**: Always call `list_sandbox_files` first and reuse persisted datasets in "
             f"`{config.data_dir}/` offline instead of re-fetching upstream data.",

@@ -12,11 +12,20 @@ import uuid
 from pathlib import Path
 
 import pytest
+from ag_ui.core import CustomEvent
 
+from agno_harness.runtime.scope import bind_scope
+from agno_harness.runtime.sidechannel import SideChannel, bind_channel
+from agno_harness.runtime.translator import make_run_scope
 from agno_harness.sandbox import (
+    EVENT_SANDBOX_ARTIFACT_EXPORTED,
+    EVENT_SANDBOX_EGRESS_UPDATED,
+    EVENT_SANDBOX_EXEC_FINISHED,
+    EVENT_SANDBOX_EXEC_STARTED,
     EndpointRule,
     OpenShellBackend,
     OpenShellSandboxToolkit,
+    SandboxBridgeModule,
     SandboxConfig,
     SandboxSessionManager,
 )
@@ -152,7 +161,7 @@ with open('/sandbox/data/events.jsonl', 'w') as f:
         f.write(json.dumps(r) + '\\n')
 table = pa.Table.from_pylist(rows)
 pq.write_table(table, '/sandbox/data/events.parquet')
-print(duckdb.sql("SELECT count(*), sum(value) FROM '/sandbox/data/events.parquet'").fetchone())
+print(duckdb.sql("SELECT count(*), sum(value) FROM '/sandbox/data/events.parquet'").fetchall()[0])
 """
         res1 = await backend.exec_python(
             sb_name,
@@ -174,7 +183,7 @@ print(duckdb.sql("SELECT count(*), sum(value) FROM '/sandbox/data/events.parquet
         assert woke == sb_name
         res2 = await backend.exec_python(
             sb_name,
-            "import duckdb; print(duckdb.sql(\"SELECT count(*) FROM '/sandbox/data/events.parquet'\").fetchone()[0])",
+            "import duckdb; print(duckdb.sql(\"SELECT count(*) FROM '/sandbox/data/events.parquet'\").fetchall()[0][0])",
             workspace=cfg.workspace,
             python_bin=cfg.python_bin,
             timeout_seconds=60,
@@ -225,11 +234,17 @@ except Exception as exc:
 
 
 async def test_live_5_scoped_egress_provider_and_public_api() -> None:
-    """Scenario 5: Scoped-egress allowlisted HTTPS fetch (with optional gateway credential provider)."""
+    """Scenario 5: Scoped-egress allowlisted HTTPS fetch and zero-plaintext provider injection."""
     backend = OpenShellBackend()
     provider = os.environ.get("AGNO_HARNESS_OPENSHELL_TEST_PROVIDER")
+    header_env = os.environ.get("AGNO_HARNESS_OPENSHELL_TEST_HEADER_ENV")
+    header_name = os.environ.get("AGNO_HARNESS_OPENSHELL_TEST_HEADER_NAME", "X-Live-Test-Token")
+    secret_value = os.environ.get("AGNO_HARNESS_OPENSHELL_TEST_SECRET_VALUE")
     target_host = os.environ.get("AGNO_HARNESS_OPENSHELL_TEST_HOST", "httpbin.org")
-    target_url = os.environ.get("AGNO_HARNESS_OPENSHELL_TEST_URL", f"https://{target_host}/get")
+    default_path = "/headers" if (provider and header_env and secret_value) else "/get"
+    target_url = os.environ.get(
+        "AGNO_HARNESS_OPENSHELL_TEST_URL", f"https://{target_host}{default_path}"
+    )
     cfg = SandboxConfig(
         mode="scoped-egress",
         image=_base_image(),
@@ -241,21 +256,45 @@ async def test_live_5_scoped_egress_provider_and_public_api() -> None:
     tid = _unique_thread("egress")
     sb_name = await mgr.ensure_ready(user_id="live-u", thread_id=tid)
     try:
-        code = f"""
+        if provider and header_env and secret_value:
+            code = f"""
+import json, os, httpx
+env_val = os.environ[{header_env!r}]
+assert env_val.startswith("openshell:resolve:"), f"expected placeholder, got {{env_val!r}}"
+r = httpx.get({target_url!r}, headers={{{header_name!r}: env_val}}, timeout=20.0)
+print(json.dumps({{"status_code": r.status_code, "env_val": env_val, "body": r.json()}}))
+"""
+            res = await backend.exec_python(
+                sb_name,
+                code,
+                workspace=cfg.workspace,
+                python_bin=cfg.python_bin,
+                timeout_seconds=45,
+                max_output_bytes=cfg.max_output_bytes,
+            )
+            assert res.exit_code == 0, res.stderr
+            payload = json.loads(res.stdout.strip())
+            assert payload["status_code"] == 200
+            assert payload["env_val"].startswith("openshell:resolve:")
+            assert secret_value not in payload["env_val"]
+            echoed_headers = {k.lower(): v for k, v in payload["body"].get("headers", {}).items()}
+            assert echoed_headers.get(header_name.lower()) == secret_value
+        else:
+            code = f"""
 import httpx
 r = httpx.get({target_url!r}, timeout=20.0)
 print(r.status_code)
 """
-        res = await backend.exec_python(
-            sb_name,
-            code,
-            workspace=cfg.workspace,
-            python_bin=cfg.python_bin,
-            timeout_seconds=45,
-            max_output_bytes=cfg.max_output_bytes,
-        )
-        assert res.exit_code == 0, res.stderr
-        assert res.stdout.strip().startswith("2")
+            res = await backend.exec_python(
+                sb_name,
+                code,
+                workspace=cfg.workspace,
+                python_bin=cfg.python_bin,
+                timeout_seconds=45,
+                max_output_bytes=cfg.max_output_bytes,
+            )
+            assert res.exit_code == 0, res.stderr
+            assert res.stdout.strip().startswith("2")
     finally:
         await mgr.cleanup(sb_name)
 
@@ -281,7 +320,13 @@ async def test_live_6_dynamic_readonly_egress_hot_update_preserves_data() -> Non
             timeout_seconds=30,
             max_output_bytes=cfg.max_output_bytes,
         )
-        await backend.add_egress_endpoint(sb_name, "example.com", port=443, workspace=cfg.workspace)
+        await backend.add_egress_endpoint(
+            sb_name,
+            "example.com",
+            port=443,
+            workspace=cfg.workspace,
+            binaries=cfg.binaries,
+        )
         res = await backend.exec_python(
             sb_name,
             """
@@ -341,3 +386,93 @@ async def test_live_7_timeout_truncation_cpu_memory_and_wait_deleted() -> None:
     finally:
         await mgr.cleanup(sb_name)
         assert await backend.get_state(sb_name, workspace=cfg.workspace) == "missing"
+
+
+async def test_live_8_toolkit_and_bridge_module_end_to_end(tmp_path: Path) -> None:
+    """Scenario 8: Full OpenShellSandboxToolkit + SandboxBridgeModule + SideChannel in RunScope."""
+    backend = OpenShellBackend()
+    cfg = SandboxConfig(
+        mode="scoped-egress",
+        image=_base_image(),
+        namespace="live",
+        allow_dynamic_egress="auto",
+    )
+    mgr = SandboxSessionManager(cfg, backend)
+    artifact_dir = tmp_path / "artifacts"
+    toolkit = OpenShellSandboxToolkit(mgr, artifact_root_dir=artifact_dir)
+    module = SandboxBridgeModule()
+
+    tid = _unique_thread("toolkit")
+    scope = make_run_scope(thread_id=tid, run_id="live-run-8", user_id="live-u")
+    channel = SideChannel()
+    sb_name = mgr.sandbox_name(user_id="live-u", thread_id=tid)
+
+    raw_csv = tmp_path / "metrics.csv"
+    raw_csv.write_text("region,revenue\nnorth,100\nsouth,250\n", encoding="utf-8")
+
+    try:
+        with bind_scope(scope), bind_channel(channel):
+            staged = await toolkit.stage_file(raw_csv)
+            assert staged == "/sandbox/data/metrics.csv"
+
+            exec_res = json.loads(
+                await toolkit.run_python(
+                    """
+import json, duckdb
+rows = duckdb.sql("SELECT sum(revenue) FROM read_csv_auto('/sandbox/data/metrics.csv')").fetchall()
+total = int(rows[0][0])
+with open('/sandbox/outputs/report.json', 'w') as f:
+    json.dump({'total_revenue': total}, f)
+print(total)
+""",
+                    purpose="Aggregate staged metrics and write report",
+                )
+            )
+            assert exec_res["status"] == "success", exec_res
+            assert exec_res["stdout"].strip() == "350"
+
+            listed = json.loads(await toolkit.list_sandbox_files("all"))
+            assert listed["status"] == "success"
+            assert any(f["path"] == "/sandbox/data/metrics.csv" for f in listed["files"]["data"])
+            assert any(
+                f["path"] == "/sandbox/outputs/report.json" for f in listed["files"]["outputs"]
+            )
+
+            exported = json.loads(await toolkit.export_artifact("/sandbox/outputs/report.json"))
+            assert exported["status"] == "success", exported
+            exported_file = artifact_dir / "report.json"
+            assert json.loads(exported_file.read_text(encoding="utf-8")) == {"total_revenue": 350}
+
+            egress_res = json.loads(
+                await toolkit.request_egress_domain(
+                    "example.com", "Verify dynamic read-only egress via toolkit"
+                )
+            )
+            assert egress_res["status"] == "success", egress_res
+
+            fetch_res = json.loads(
+                await toolkit.run_python(
+                    "import httpx; print(httpx.get('https://example.com', timeout=20.0).status_code)",
+                    purpose="Fetch example.com after dynamic policy update",
+                )
+            )
+            assert fetch_res["status"] == "success", fetch_res
+            assert fetch_res["stdout"].strip() == "200"
+
+        side_items = channel.drain_nowait()
+        custom_events: list[CustomEvent] = []
+        for item in side_items:
+            assert module.claims_item(item)
+            async for ev in module.stage_item(item, scope, convert=lambda _c, _s: iter(())):
+                assert isinstance(ev, CustomEvent)
+                custom_events.append(ev)
+
+        names = [ev.name for ev in custom_events]
+        assert names.count(EVENT_SANDBOX_EXEC_STARTED) == 2
+        assert names.count(EVENT_SANDBOX_EXEC_FINISHED) == 2
+        assert EVENT_SANDBOX_ARTIFACT_EXPORTED in names
+        assert EVENT_SANDBOX_EGRESS_UPDATED in names
+        assert module.data(scope)["counts"]["artifacts_exported"] == 1
+        assert module.data(scope)["counts"]["egress_updates"] == 1
+    finally:
+        await mgr.cleanup(sb_name)
