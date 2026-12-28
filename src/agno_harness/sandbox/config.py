@@ -5,9 +5,28 @@ from __future__ import annotations
 import ipaddress
 import posixpath
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+DEFAULT_SLIM_IMAGE = "ghcr.io/brikerman/agno-harness-sandbox:slim"
+DEFAULT_ANALYTICS_IMAGE = "ghcr.io/brikerman/agno-harness-sandbox:latest"
+DEFAULT_OFFICE_IMAGE = "ghcr.io/brikerman/agno-harness-sandbox:office"
+
+SLIM_PREINSTALLED_PACKAGES: tuple[str, ...] = (
+    "httpx",
+    "requests",
+    "tenacity",
+    "beautifulsoup4",
+    "lxml",
+    "orjson",
+    "python-dateutil",
+    "charset-normalizer",
+    "openpyxl",
+    "tabulate",
+    "pyyaml",
+    "pydantic",
+)
 
 DEFAULT_PREINSTALLED_PACKAGES: tuple[str, ...] = (
     "httpx",
@@ -29,6 +48,19 @@ DEFAULT_PREINSTALLED_PACKAGES: tuple[str, ...] = (
     "matplotlib",
     "pillow",
     "scipy",
+)
+
+OFFICE_EXTRA_PACKAGES: tuple[str, ...] = (
+    "python-pptx",
+    "playwright",
+    "markitdown",
+    "pdfplumber",
+    "pptxgenjs",
+)
+
+OFFICE_PREINSTALLED_PACKAGES: tuple[str, ...] = (
+    *DEFAULT_PREINSTALLED_PACKAGES,
+    *OFFICE_EXTRA_PACKAGES,
 )
 
 _HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -135,7 +167,7 @@ class SandboxConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["compute-only", "scoped-egress"] = "compute-only"
-    image: str = "ghcr.io/brikerman/agno-harness-sandbox:latest"
+    image: str = DEFAULT_ANALYTICS_IMAGE
     python_bin: str = "/opt/analytics-venv/bin/python"
     workspace: str = "default"
     namespace: str = "ah"
@@ -152,9 +184,12 @@ class SandboxConfig(BaseModel):
             "/proc",
             "/sys/fs/cgroup",
             "/opt/analytics-venv",
+            "/dev",
         ]
     )
-    read_write_paths: list[str] = Field(default_factory=lambda: ["/tmp", "/sandbox"])
+    read_write_paths: list[str] = Field(
+        default_factory=lambda: ["/tmp", "/sandbox", "/dev/null", "/dev/shm"]
+    )
     providers: list[str] = Field(default_factory=list)
     allowed_endpoints: list[EndpointRule] = Field(default_factory=list)
     allow_dynamic_egress: Literal["off", "hitl", "auto"] = "off"
@@ -206,9 +241,54 @@ class SandboxConfig(BaseModel):
                 )
         return self
 
+    @classmethod
+    def slim_preset(cls, **overrides: Any) -> SandboxConfig:
+        """Return a lean ``SandboxConfig`` targeting the ``:slim`` image."""
+        defaults: dict[str, Any] = {
+            "image": DEFAULT_SLIM_IMAGE,
+            "preinstalled_packages": list(SLIM_PREINSTALLED_PACKAGES),
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
+
+    @classmethod
+    def office_preset(cls, **overrides: Any) -> SandboxConfig:
+        """Return an ``:office`` preset with LibreOffice, Chromium, Node.js, and PPTX tools."""
+        defaults: dict[str, Any] = {
+            "image": DEFAULT_OFFICE_IMAGE,
+            "cpu": "4",
+            "memory": "4Gi",
+            "read_only_paths": [
+                "/usr",
+                "/lib",
+                "/etc",
+                "/bin",
+                "/proc",
+                "/sys/fs/cgroup",
+                "/opt/analytics-venv",
+                "/dev",
+                "/var",
+            ],
+            "binaries": [
+                "/opt/analytics-venv/bin/python",
+                "/usr/bin/python3.12",
+                "/usr/bin/python3",
+                "/usr/bin/node",
+            ],
+            "preinstalled_packages": list(OFFICE_PREINSTALLED_PACKAGES),
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
+
 
 __all__ = [
+    "DEFAULT_ANALYTICS_IMAGE",
+    "DEFAULT_OFFICE_IMAGE",
     "DEFAULT_PREINSTALLED_PACKAGES",
+    "DEFAULT_SLIM_IMAGE",
+    "OFFICE_EXTRA_PACKAGES",
+    "OFFICE_PREINSTALLED_PACKAGES",
+    "SLIM_PREINSTALLED_PACKAGES",
     "EndpointRule",
     "SandboxConfig",
 ]

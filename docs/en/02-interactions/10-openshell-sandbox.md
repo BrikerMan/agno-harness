@@ -106,11 +106,25 @@ sudo systemctl restart openshell-gateway
 
 ---
 
-## 3. Official Analytics Image & Custom Extensions
+## 3. Official 3-Tier Sandbox Images & Custom Extensions
 
-The default image is `ghcr.io/brikerman/agno-harness-sandbox:latest` (built from [`resources/templates/sandbox/Dockerfile.analytics`](../../../resources/templates/sandbox/Dockerfile.analytics)). It ships Python 3.12 with `/opt/analytics-venv` preinstalled with common analytics libraries (`duckdb`, `pyarrow`, `pandas`, `numpy`, `matplotlib`, `openpyxl`, `httpx`, `scipy`, etc.), CJK chart fonts (`fonts-wqy-zenhei`), and `MPLBACKEND=Agg`, without `pip` or `uv` in the runtime stage.
+All three official images are built from a single multi-target [`resources/templates/sandbox/Dockerfile`](../../../resources/templates/sandbox/Dockerfile) (without `pip` or `uv` in any runtime stage):
 
-To add domain-specific packages without rebuilding from scratch, extend the base image using a two-stage `Dockerfile`:
+| Tier | Image tag | Approx. size | Preset | Included stack |
+|---|---|---|---|---|
+| `slim` | `ghcr.io/brikerman/agno-harness-sandbox:slim` | ~250 MB | `SandboxConfig.slim_preset()` | Python 3.12, `httpx`, `requests`, `beautifulsoup4`, `lxml`, `openpyxl`, `pydantic`, `pyyaml`, `orjson` |
+| `analytics` | `ghcr.io/brikerman/agno-harness-sandbox:latest` | ~1.5 GB | `SandboxConfig()` | `slim` + `duckdb`, `pyarrow`, `pandas`, `numpy`, `matplotlib`, `pillow`, `scipy`, `fonts-wqy-zenhei`, `MPLBACKEND=Agg` |
+| `office` | `ghcr.io/brikerman/agno-harness-sandbox:office` | ~4.2 GB | `SandboxConfig.office_preset()` | `analytics` + Node.js 22, `pptxgenjs`, `sharp`, `python-pptx`, Playwright Chromium (`/usr/local/share/pw-browsers`), LibreOffice Impress, `poppler-utils`, `fonts-noto-cjk`, `markitdown`, `pdfplumber` |
+
+```python
+from agno_harness import SandboxConfig
+
+slim_cfg = SandboxConfig.slim_preset()
+analytics_cfg = SandboxConfig()  # default :latest
+office_cfg = SandboxConfig.office_preset()  # cpu="4", memory="4Gi", /var RO, /usr/bin/node
+```
+
+To add domain-specific packages without rebuilding from scratch, extend any tier with a two-stage `Dockerfile`:
 
 ```dockerfile
 FROM ghcr.io/astral-sh/uv:0.7 AS uv-bin
@@ -129,7 +143,23 @@ Point `SandboxConfig(image="your-registry/analytics-sandbox:1.0")` at your custo
 
 ---
 
-## 4. Zero-Plaintext Credential Providers & Dynamic Egress (HITL)
+## 4. Native-Editable PPTX Engine & Visual QA (`:office`)
+
+The `:office` image ships a 100% per-element native-editable PPTX pipeline at `/usr/local/share/agno-sandbox/pptx/` that never flattens slides into static screenshots:
+
+1. **HTML/CSS Authoring (`1280x720`)**: The agent writes `section.slide` pages using semantic attributes: `data-bg-img="1"` (standalone background picture), `data-box` (native vector container supporting RGBA fills and CSS `linear-gradient(...)` scrims), `img[data-img]` (independent cropped picture), `data-chart` (JSON spec for native PowerPoint charts), `data-table` (native table), and `data-text` (native textboxes).
+2. **Playwright DOM Extraction + PptxGenJS + Native OOXML Gradients**:
+   ```bash
+   /opt/analytics-venv/bin/python /usr/local/share/agno-sandbox/pptx/extract_and_build.py \
+     /sandbox/data/deck.html /sandbox/outputs/deck.pptx \
+     --render-dir /sandbox/outputs/preview
+   ```
+   Playwright Chromium extracts exact paint-order bounding boxes, Pillow crops each image independently, Node.js `compile_pptx.mjs` (`PptxGenJS`) builds native textboxes (`wrap: true` with CJK right-edge buffers), shapes, pictures, charts, and tables, and an OOXML pass upgrades CSS `linear-gradient(...)` boxes to true DrawingML `<a:gradFill>` with `<a:alpha>` stops.
+3. **LibreOffice Visual QA & Programmatic Inspection**: With `--render-dir`, LibreOffice Impress + `pdftoppm` renders per-slide PNG previews and prints an editability JSON summary. On the host, `inspect_pptx_editability(path)` verifies textboxes, vector shapes, gradients, pictures, native charts, and flags flattened image decks (`is_flattened_image_deck`).
+
+---
+
+## 5. Zero-Plaintext Credential Providers & Dynamic Egress (HITL)
 
 ### Zero-plaintext credential injection
 

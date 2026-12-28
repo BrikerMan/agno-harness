@@ -105,11 +105,25 @@ sudo systemctl restart openshell-gateway
 
 ---
 
-## 3. 官方数据分析镜像与自定义扩展
+## 3. 官方三档沙箱镜像与自定义扩展
 
-默认镜像为 `ghcr.io/brikerman/agno-harness-sandbox:latest`（由 [`resources/templates/sandbox/Dockerfile.analytics`](../../../resources/templates/sandbox/Dockerfile.analytics) 多阶段构建）。镜像内置 Python 3.12 与 `/opt/analytics-venv` 常用分析包（`duckdb`、`pyarrow`、`pandas`、`numpy`、`matplotlib`、`openpyxl`、`httpx`、`scipy` 等）、中文字体（`fonts-wqy-zenhei`）与 `MPLBACKEND=Agg`，且运行阶段不包含 `pip` 或 `uv`。
+三档官方镜像由统一的多目标 [`resources/templates/sandbox/Dockerfile`](../../../resources/templates/sandbox/Dockerfile) 构建（运行阶段均不含 `pip` 或 `uv`）：
 
-如需追加业务专属依赖，可基于官方镜像进行两阶段扩展：
+| 档位 | 镜像标签 | 预估体积 | 预设配置 | 内置能力 |
+|---|---|---|---|---|
+| `slim` | `ghcr.io/brikerman/agno-harness-sandbox:slim` | ~250 MB | `SandboxConfig.slim_preset()` | Python 3.12、`httpx`、`requests`、`beautifulsoup4`、`lxml`、`openpyxl`、`pydantic`、`pyyaml`、`orjson` |
+| `analytics` | `ghcr.io/brikerman/agno-harness-sandbox:latest` | ~1.5 GB | `SandboxConfig()` | `slim` + `duckdb`、`pyarrow`、`pandas`、`numpy`、`matplotlib`、`pillow`、`scipy`、`fonts-wqy-zenhei`、`MPLBACKEND=Agg` |
+| `office` | `ghcr.io/brikerman/agno-harness-sandbox:office` | ~4.2 GB | `SandboxConfig.office_preset()` | `analytics` + Node.js 22、`pptxgenjs`、`sharp`、`python-pptx`、Playwright Chromium（`/usr/local/share/pw-browsers`）、LibreOffice Impress、`poppler-utils`、`fonts-noto-cjk`、`markitdown`、`pdfplumber` |
+
+```python
+from agno_harness import SandboxConfig
+
+slim_cfg = SandboxConfig.slim_preset()
+analytics_cfg = SandboxConfig()  # 默认 :latest
+office_cfg = SandboxConfig.office_preset()  # cpu="4", memory="4Gi", /var 只读, /usr/bin/node
+```
+
+如需追加业务专属依赖，可基于任意档位镜像进行两阶段扩展：
 
 ```dockerfile
 FROM ghcr.io/astral-sh/uv:0.7 AS uv-bin
@@ -128,7 +142,23 @@ COPY --from=builder /opt/analytics-venv /opt/analytics-venv
 
 ---
 
-## 4. 零明文凭证 Provider 与 HITL 动态只读出站
+## 4. 逐元素原生可编辑 PPTX 引擎与视觉质检（`:office`）
+
+`:office` 镜像在 `/usr/local/share/agno-sandbox/pptx/` 内置了 100% 逐元素原生可编辑的 PPTX 渲染管线，严禁将整页幻灯片拍扁为一张背景图：
+
+1. **编写 1280×720 HTML/CSS 幻灯片**：Agent 使用 `section.slide` 与语义标记构建页面：`data-bg-img="1"`（独立底层背景图片）、`data-box`（原生矢量容器，支持 RGBA 透明色与 CSS `linear-gradient(...)` 渐变蒙版）、`img[data-img]`（独立裁切前景图片）、`data-chart`（原生可编辑 PowerPoint 图表 JSON）、`data-table`（原生表格）以及 `data-text`（原生文本框）。
+2. **Playwright DOM 布局提取 → PptxGenJS → 原生 OOXML 渐变**：
+   ```bash
+   /opt/analytics-venv/bin/python /usr/local/share/agno-sandbox/pptx/extract_and_build.py \
+     /sandbox/data/deck.html /sandbox/outputs/deck.pptx \
+     --render-dir /sandbox/outputs/preview
+   ```
+   Playwright Chromium 按真实绘制顺序提取几何坐标，Pillow 对每张图片按容器比例与圆角独立裁切，Node.js `compile_pptx.mjs`（`PptxGenJS`）逐一生成原生文本框（始终开启 `wrap: true` 并附带 CJK 右侧留白缓冲）、矢量图形、图片、图表与表格，最后由 OOXML 后处理将 CSS `linear-gradient(...)` 容器升级为真正的 DrawingML `<a:gradFill>` + `<a:alpha>` 渐变图形。
+3. **LibreOffice 视觉质检与可编辑性审计**：传入 `--render-dir` 后自动调用 LibreOffice Impress 与 `pdftoppm` 渲染逐页 PNG 预览并输出 QA JSON 报告；宿主侧也可使用 `inspect_pptx_editability(path)` 校验文本框、矢量图形、渐变图形、图片与原生图表数量，并检测是否存在整页拍扁图片（`is_flattened_image_deck`）。
+
+---
+
+## 5. 零明文凭证 Provider 与 HITL 动态只读出站
 
 ### 零明文凭证注入
 

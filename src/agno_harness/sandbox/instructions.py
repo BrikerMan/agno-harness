@@ -70,6 +70,27 @@ def build_sandbox_instructions(config: SandboxConfig) -> str:
             f"`{config.data_dir}/` offline instead of re-fetching upstream data.",
         ]
     )
+
+    pkg_set = {pkg.lower() for pkg in config.preinstalled_packages}
+    is_office = (
+        ":office" in config.image.lower() or "pptxgenjs" in pkg_set or "python-pptx" in pkg_set
+    )
+    if is_office:
+        lines.extend(
+            [
+                "",
+                "### Native Editable PPTX & Visual QA SOP",
+                "- NEVER flatten entire slides into single screenshot backdrop images. Every box, gradient scrim, photo, chart, table, and text block must be an independent native editable OOXML object.",
+                "- Author a clean `1280x720` HTML/CSS deck with `section.slide` pages and semantic element markers: "
+                '`data-bg-img="1"` (standalone full-bleed background picture), `data-box` (native vector container supporting solid RGBA fills and CSS `linear-gradient(...)` scrims), '
+                "`img[data-img]` (independent cropped picture), `data-chart` (JSON chart spec for native PowerPoint charts), `data-table` (JSON table spec), and `data-text` (native textboxes).",
+                f"- Compile and render previews in one command: "
+                f"`{config.python_bin} /usr/local/share/agno-sandbox/pptx/extract_and_build.py <deck.html> {config.outputs_dir}/deck.pptx --render-dir {config.outputs_dir}/preview`.",
+                "- Inspect the QA JSON report (confirm `is_flattened_image_deck` is `false` and expected text/shape/picture/chart counts) and review the LibreOffice PNG previews for text overflow, overlap, or contrast issues; fix the HTML and re-render before finalizing.",
+                f"- Export `{config.outputs_dir}/deck.pptx` and key preview PNGs via `export_artifact`.",
+            ]
+        )
+
     return "\n".join(lines)
 
 

@@ -23,13 +23,18 @@ from agno_harness.runtime.scope import bind_scope
 from agno_harness.runtime.sidechannel import SideChannel, bind_channel
 from agno_harness.runtime.translator import make_run_scope
 from agno_harness.sandbox import (
+    DEFAULT_ANALYTICS_IMAGE,
+    DEFAULT_OFFICE_IMAGE,
     DEFAULT_PREINSTALLED_PACKAGES,
+    DEFAULT_SLIM_IMAGE,
     EVENT_SANDBOX_ARTIFACT_EXPORTED,
     EVENT_SANDBOX_EGRESS_UPDATED,
     EVENT_SANDBOX_EXEC_FINISHED,
     EVENT_SANDBOX_EXEC_HEARTBEAT,
     EVENT_SANDBOX_EXEC_STARTED,
     MAX_SANDBOX_NAME_LENGTH,
+    OFFICE_EXTRA_PACKAGES,
+    SLIM_PREINSTALLED_PACKAGES,
     EgressGuard,
     EndpointRule,
     ExecResult,
@@ -201,7 +206,31 @@ class TestSandboxConfig:
         assert cfg.allow_dynamic_egress == "off"
         assert "/proc" in cfg.read_only_paths
         assert "/sys/fs/cgroup" in cfg.read_only_paths
+        assert "/dev" in cfg.read_only_paths
+        assert "/dev/null" in cfg.read_write_paths
+        assert "/dev/shm" in cfg.read_write_paths
+        assert cfg.image == DEFAULT_ANALYTICS_IMAGE
         assert tuple(cfg.preinstalled_packages) == DEFAULT_PREINSTALLED_PACKAGES
+
+    def test_slim_and_office_presets(self) -> None:
+        slim = SandboxConfig.slim_preset(namespace="s1")
+        assert slim.image == DEFAULT_SLIM_IMAGE
+        assert slim.namespace == "s1"
+        assert tuple(slim.preinstalled_packages) == SLIM_PREINSTALLED_PACKAGES
+        assert "duckdb" not in slim.preinstalled_packages
+
+        office = SandboxConfig.office_preset(exec_timeout_seconds=240)
+        assert office.image == DEFAULT_OFFICE_IMAGE
+        assert office.cpu == "4"
+        assert office.memory == "4Gi"
+        assert office.exec_timeout_seconds == 240
+        assert "/var" in office.read_only_paths
+        assert "/dev" in office.read_only_paths
+        assert "/dev/null" in office.read_write_paths
+        assert "/dev/shm" in office.read_write_paths
+        assert "/usr/bin/node" in office.binaries
+        for pkg in OFFICE_EXTRA_PACKAGES:
+            assert pkg in office.preinstalled_packages
 
     def test_compute_only_rejects_providers_endpoints_or_dynamic_egress(self) -> None:
         with pytest.raises(ValidationError, match="compute-only"):
@@ -890,23 +919,57 @@ class TestInstructionsAndArtifacts:
         assert "scoped-egress" in egress_text
         assert "api.example.com:443" in egress_text
         assert "request_egress_domain" in egress_text
+        assert "extract_and_build.py" not in compute_text
 
-    def test_dockerfile_includes_all_default_packages_and_runtime_hardening(self) -> None:
+        office_text = build_sandbox_instructions(SandboxConfig.office_preset())
+        assert "extract_and_build.py" in office_text
+        assert "data-chart" in office_text
+        assert "is_flattened_image_deck" in office_text
+
+    def test_dockerfile_three_tier_targets_and_workflow_matrix(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
-        dockerfile = (repo_root / "resources/templates/sandbox/Dockerfile.analytics").read_text(
+        dockerfile = (repo_root / "resources/templates/sandbox/Dockerfile").read_text(
             encoding="utf-8"
         )
         for pkg in DEFAULT_PREINSTALLED_PACKAGES:
-            assert pkg in dockerfile, f"Missing {pkg!r} in Dockerfile.analytics"
+            assert pkg in dockerfile, f"Missing {pkg!r} in Dockerfile"
+        for pkg in ("python-pptx", "playwright", "markitdown", "pdfplumber"):
+            assert pkg in dockerfile, f"Missing office package {pkg!r} in Dockerfile"
+
         assert "ghcr.io/astral-sh/uv:0.7" in dockerfile
+        assert "node:22-bookworm-slim" in dockerfile
         assert "nvcr.io/nvidia/base/ubuntu:24.04" in dockerfile
+        assert "AS slim" in dockerfile
+        assert "AS analytics" in dockerfile
+        assert "AS office" in dockerfile
         assert "# syntax=" not in dockerfile
         assert "--no-seed" not in dockerfile
         assert "fonts-wqy-zenhei" in dockerfile
+        assert "fonts-noto-cjk" in dockerfile
         assert "MPLBACKEND=Agg" in dockerfile
         assert "/opt/analytics-venv/PACKAGES.txt" in dockerfile
+        assert "/usr/local/share/pw-browsers" in dockerfile
+        assert "/usr/local/share/agno-sandbox/pptx" in dockerfile
+        assert "libreoffice-impress" in dockerfile
+        assert "poppler-utils" in dockerfile
+        assert "ARG UV_DEFAULT_INDEX" in dockerfile
+        assert "ARG NPM_REGISTRY" in dockerfile
 
-        # Final runtime stage must not copy uv into the runtime image
-        runtime_stage = dockerfile.split("AS runtime", maxsplit=1)[1]
-        assert "uv-bin" not in runtime_stage
-        assert "/usr/local/bin/uv" not in runtime_stage
+        # Final runtime stages must not copy uv into the runtime images
+        slim_runtime = dockerfile.split("AS slim\n", maxsplit=1)[1].split(
+            "AS analytics-builder", 1
+        )[0]
+        assert "uv-bin" not in slim_runtime
+        assert "/usr/local/bin/uv" not in slim_runtime
+
+        office_runtime = dockerfile.split("AS office\n", maxsplit=1)[1]
+        assert "uv-bin" not in office_runtime
+        assert "/usr/local/bin/uv" not in office_runtime
+        assert "npm install" not in office_runtime
+
+        workflow = yaml.safe_load(
+            (repo_root / ".github/workflows/sandbox-image.yml").read_text(encoding="utf-8")
+        )
+        matrix_entries = workflow["jobs"]["build-and-push"]["strategy"]["matrix"]["include"]
+        targets = [entry["target"] for entry in matrix_entries]
+        assert targets == ["slim", "analytics", "office"]

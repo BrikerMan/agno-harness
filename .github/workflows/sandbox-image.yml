@@ -19,6 +19,28 @@ permissions:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: slim
+            tags: |
+              type=raw,value=slim
+              type=semver,pattern={{version}}-slim
+              type=sha,prefix=sha-,suffix=-slim,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          - target: analytics
+            tags: |
+              type=raw,value=latest
+              type=raw,value=analytics
+              type=semver,pattern={{version}}
+              type=semver,pattern={{major}}.{{minor}}
+              type=sha,prefix=sha-,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          - target: office
+            tags: |
+              type=raw,value=office
+              type=semver,pattern={{version}}-office
+              type=sha,prefix=sha-,suffix=-office,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,20 +64,17 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/brikerman/agno-harness-sandbox
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' }}
-            type=sha,prefix=sha-,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: ${{ matrix.tags }}
 
-      - name: Build and push analytics sandbox image
+      - name: Build and push ${{ matrix.target }} sandbox image
         uses: docker/build-push-action@v6
         with:
           context: resources/templates/sandbox
-          file: resources/templates/sandbox/Dockerfile.analytics
+          file: resources/templates/sandbox/Dockerfile
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=sandbox-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=sandbox-${{ matrix.target }}
