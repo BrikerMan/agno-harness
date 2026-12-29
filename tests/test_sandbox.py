@@ -1267,6 +1267,11 @@ class TestInstructionsAndArtifacts:
         assert "uv-bin" not in office_runtime
         assert "/usr/local/bin/uv" not in office_runtime
         assert "npm install" not in office_runtime
+        assert "/usr/local/bin/node-bin" in office_runtime
+        assert 'export NODE_PATH="${NODE_PATH:-/usr/local/lib/node_modules}"' in office_runtime
+        assert 'exec /usr/local/bin/node-bin "$@"' in office_runtime
+        assert "sitecustomize.py" in office_runtime
+        assert "_agno_sandbox_env.pth" in office_runtime
 
         workflow = yaml.safe_load(
             (repo_root / ".github/workflows/sandbox-image.yml").read_text(encoding="utf-8")

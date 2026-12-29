@@ -140,10 +140,16 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/pw-browsers \
 
 COPY --from=office-builder /opt/analytics-venv /opt/analytics-venv
 COPY --from=office-builder /usr/local/share/pw-browsers /usr/local/share/pw-browsers
-COPY --from=node-builder /usr/local/bin/node /usr/bin/node
+COPY --from=node-builder /usr/local/bin/node /usr/local/bin/node-bin
 COPY --from=node-builder /opt/node-pkgs/node_modules /usr/local/lib/node_modules
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN printf '%s\n' \
+        '#!/bin/sh' \
+        'export NODE_PATH="${NODE_PATH:-/usr/local/lib/node_modules}"' \
+        'exec /usr/local/bin/node-bin "$@"' \
+        > /usr/bin/node && \
+    /opt/analytics-venv/bin/python -c 'import pathlib, sysconfig; p = pathlib.Path(sysconfig.get_path("purelib")); code = "import os\nos.environ.setdefault(\"PLAYWRIGHT_BROWSERS_PATH\", \"/usr/local/share/pw-browsers\")\nos.environ.setdefault(\"NODE_PATH\", \"/usr/local/lib/node_modules\")\n"; (p / "sitecustomize.py").write_text(code, encoding="utf-8"); (p / "_agno_sandbox_env.pth").write_text("import os; os.environ.setdefault(\"PLAYWRIGHT_BROWSERS_PATH\", \"/usr/local/share/pw-browsers\"); os.environ.setdefault(\"NODE_PATH\", \"/usr/local/lib/node_modules\")\n", encoding="utf-8")' && \
+    apt-get update && apt-get install -y --no-install-recommends \
         libreoffice-impress \
         poppler-utils \
         fonts-noto-cjk \
@@ -154,7 +160,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && /opt/analytics-venv/bin/playwright install-deps chromium-headless-shell \
     && rm -rf /var/lib/apt/lists/* \
     && chmod -R a+rX /opt/analytics-venv /usr/local/share/pw-browsers /usr/local/lib/node_modules \
-    && chmod a+rx /usr/bin/node \
+    && chmod a+rx /usr/bin/node /usr/local/bin/node-bin \
     && find /usr/local/share/pw-browsers -name 'chrome-headless-shell' -exec chmod a+rx {} + \
     && fc-cache -f
 
