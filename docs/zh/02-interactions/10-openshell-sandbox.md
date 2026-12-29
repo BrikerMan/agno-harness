@@ -48,7 +48,8 @@ agent = Agent(
     model=model(),
     tools=[sandbox_toolkit],
 )
-runtime = AgentRuntime(agent=agent, modules=[SandboxBridgeModule()])
+runtime = AgentRuntime(agent=agent)
+runtime.register_module(SandboxBridgeModule())
 
 # 宿主侧投递待分析文件（不会作为 LLM 工具暴露）：
 await sandbox_toolkit.stage_file("uploads/sales_q1.csv", user_id="u1", thread_id="t1")
@@ -102,8 +103,9 @@ sandbox_toolkit = OpenShellSandboxToolkit(
 
 - **Fail-closed 校验**：开启 `workspace_sync` 但未提供 `host_workspace_dir` 时会直接抛出 `ValueError`。
 - **极简 LLM 工具面**：`OpenShellSandboxToolkit` 仅注册 `run_python` 与 `export_artifact`（以及仅在 `SCOPED_EGRESS` 且开启动态出站时注册的 `request_egress_domain`）。模型直接在 `run_python` 中通过 `Path.rglob`、`ls`/`head`/`wc -l` 或 `duckdb`/`pandas` 预览一次往返检查 `/sandbox/workspace`、`/sandbox/data` 与 `/sandbox/outputs`，宿主目录读取仍由 `WorkspaceToolkit` 负责。
-- **增量 Sync-IN（`READ_ONLY` / `READ_WRITE`）**：在每次 `run_python` 之前，仅将新增或变更的文件（含多级子目录）增量上传到 `/sandbox/workspace/`，并在 `run_python` 返回 JSON 中附上 `synced_workspace_files`（最多 20 条）；自动排除密钥文件（`.env`、`*.pem`、`*.key`、`credentials.json` 等，放行 `.env.example`/`.env.sample`）、版本控制/缓存目录（`.git`、`.venv`、`node_modules`、`__pycache__`）、指向目录外的软链接及超限大文件；沙箱重建时自动失效快照并重新全量同步。
-- **增量 Sync-OUT（仅 `READ_WRITE`）**：每次 `run_python` 结束后，自动将 `/sandbox/outputs/` 中新增或变更的文件（含多级子目录）同步回 `{host_workspace_dir}/outputs/`（且 Sync-IN 会跳过 `outputs/` 防止回环）。
+- **增量 Sync-IN（`READ_ONLY` / `READ_WRITE`）**：在每次 `run_python` 之前，仅将新增或变更的文件（含多级子目录）增量上传到 `/sandbox/workspace/`，并在 `run_python` 返回 JSON 中附上 `synced_workspace_files`（最多 20 条）；自动排除密钥文件（`.env`、`*.pem`、`*.key`、`credentials.json` 等，放行 `.env.example`/`.env.sample`）、版本控制/缓存目录（`.git`、`.venv`、`node_modules`、`__pycache__`）、所有文件与目录软链接及超限大文件；沙箱重建时自动失效快照并重新全量同步。
+- **显式开启 `.env` 同步（`workspace_allow_dotenv=True`）**：默认 `False`（fail-closed）。如业务场景确需将工作区内的 `.env` 同步入沙箱，可显式传入 `workspace_allow_dotenv=True`（仍严格拦截 `.git/`、`*.pem`、`*.key`、`id_rsa*`、`id_ed25519*`、软链接及超限文件），并强烈建议配合最小权限只读 Key 与 `SandboxMode.SCOPED_EGRESS` 白名单端点使用。
+- **增量 Sync-OUT（仅 `READ_WRITE`）**：每次 `run_python` 结束后，自动将 `/sandbox/outputs/` 中新增或变更的文件（含多级子目录，受 `workspace_max_file_bytes` / `workspace_max_total_bytes` 限制且跳过软链接）同步回 `{host_workspace_dir}/outputs/`（且 Sync-IN 会跳过 `outputs/` 防止回环）。
 - **大脚本（> 24 KiB）透明执行**：`OpenShellBackend.exec_python` 检测到脚本大于 24 KiB 时，会自动上传到 `/tmp` 临时脚本并通过 `runpy.run_path` 执行并在 `finally` 清理，无感绕过 OpenShell gRPC 的 32 KiB 单参数限制，小脚本仍走直连 `-c` 零开销。
 
 - 在应用启动阶段调用 `sessions.start_reaper(interval_seconds=60.0)`、退出时 `await sessions.stop_reaper()`，可自动停止空闲沙箱并在后续对话唤醒时保留 `/sandbox/data` 与 `/sandbox/outputs`。

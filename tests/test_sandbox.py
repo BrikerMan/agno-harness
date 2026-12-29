@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -245,6 +245,7 @@ class TestSandboxConfig:
         assert "/dev/null" in office.read_write_paths
         assert "/dev/shm" in office.read_write_paths
         assert "/usr/bin/node" in office.binaries
+        assert "/usr/local/bin/node-bin" in office.binaries
         for pkg in OFFICE_EXTRA_PACKAGES:
             assert pkg in office.preinstalled_packages
 
@@ -290,6 +291,9 @@ class TestSandboxConfig:
             "api.example.com:443",
             "localhost",
             "127.0.0.1",
+            "0x7f.0.0.1",
+            "0xa9.0xfe.0xa9.0xfe",
+            "example.123",
             "::1",
             "[::1]",
             "-bad.example.com",
@@ -414,6 +418,9 @@ class TestEgressGuard:
         [
             "",
             "127.0.0.1",
+            "0x7f.0.0.1",
+            "0xa9.0xfe.0xa9.0xfe",
+            "example.123",
             "169.254.169.254",
             "::1",
             "*.example.com",
@@ -564,6 +571,23 @@ class TestSandboxSessionManager:
         assert task.done()
         assert backend.states[name] == "stopped"
 
+    async def test_active_sandbox_is_protected_from_idle_reaper(self) -> None:
+        now = 10.0
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(idle_stop_seconds=5), backend, clock=lambda: now)
+        name = await mgr.ensure_ready(user_id="u", thread_id="t")
+
+        with mgr.mark_active(name):
+            assert mgr.is_active(name) is True
+            now = 50.0
+            assert await mgr.stop_idle_sandboxes() == []
+            assert backend.states[name] == "running"
+
+        assert mgr.is_active(name) is False
+        now = 60.0
+        assert await mgr.stop_idle_sandboxes() == [name]
+        assert backend.states[name] == "stopped"
+
 
 # ── 5. OpenShellSandboxToolkit & SandboxBridgeModule ─────────────────────
 
@@ -682,6 +706,12 @@ class TestToolkitAndBridgeModule:
                 await toolkit.export_artifact("/sandbox/outputs/report.png", filename="../evil.png")
             )
             assert err_name["status"] == "error"
+            err_null = json.loads(
+                await toolkit.export_artifact(
+                    "/sandbox/outputs/report.png", filename="evil\x00.png"
+                )
+            )
+            assert err_null["status"] == "error"
 
             # Allowed: export from /sandbox/outputs
             ok = json.loads(await toolkit.export_artifact("/sandbox/outputs/report.png"))
@@ -701,11 +731,17 @@ class TestToolkitAndBridgeModule:
         tk_off = OpenShellSandboxToolkit(SandboxSessionManager(cfg_off, backend))
         assert "request_egress_domain" not in tk_off.async_functions
 
-        # hitl -> registered with requires_confirmation=True
+        # hitl -> registered with requires_confirmation=True and no spurious Agno warning
         cfg_hitl = SandboxConfig(mode="scoped-egress", allow_dynamic_egress="hitl")
-        tk_hitl = OpenShellSandboxToolkit(SandboxSessionManager(cfg_hitl, backend))
+        tk_hitl = OpenShellSandboxToolkit(
+            SandboxSessionManager(cfg_hitl, backend),
+            instructions="",
+            timeout=45,
+        )
         assert "request_egress_domain" in tk_hitl.async_functions
         assert tk_hitl.async_functions["request_egress_domain"].requires_confirmation is True
+        assert tk_hitl.instructions == ""
+        assert tk_hitl.timeout == 45
 
         # auto -> registered with requires_confirmation=False
         async def _resolver(host: str, port: int) -> list[str]:
@@ -788,10 +824,11 @@ class TestToolkitAndBridgeModule:
             d.mkdir()
             (d / "ignored.txt").write_text("junk", encoding="utf-8")
 
-        # Symlink pointing outside host_workspace_dir MUST be blocked
+        # Symlinks (both external and internal bypass like notes_link.txt -> .env) MUST be blocked
         outside = tmp_path / "outside_secret.txt"
         outside.write_text("top-secret", encoding="utf-8")
         (ws / "escape_link.txt").symlink_to(outside)
+        (ws / "internal_env_link.txt").symlink_to(ws / ".env")
 
         # Oversized file MUST be skipped
         (ws / "huge.bin").write_bytes(b"x" * 2048)
@@ -891,6 +928,76 @@ class TestToolkitAndBridgeModule:
         await tk.run_python("print('noop')", purpose="second")
         assert sum(1 for c in backend.calls if c[0] == "download_file") == 1
         assert "/sandbox/workspace/outputs/sub/chart.txt" not in backend.files[sb_name]
+
+    async def test_workspace_allow_dotenv_and_sync_out_hardening(self, tmp_path: Path) -> None:
+        ws = tmp_path / "ws_dotenv"
+        ws.mkdir()
+        (ws / ".env").write_text("READONLY_API_KEY=abc\n", encoding="utf-8")
+        (ws / ".env.local").write_text("MODE=dev\n", encoding="utf-8")
+        (ws / "private.pem").write_text("PRIVATE", encoding="utf-8")
+        (ws / "id_rsa").write_text("SSH", encoding="utf-8")
+        (ws / "link_to_env.txt").symlink_to(ws / ".env")
+
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_WRITE,
+            workspace_allow_dotenv=True,
+            workspace_max_file_bytes=64,
+            workspace_max_total_bytes=100,
+        )
+
+        # Oversized and total-capped outputs must be skipped during sync-OUT
+        orig_exec = backend.exec_python
+
+        async def _exec_and_emit(name: str, code: str, **kwargs: Any) -> ExecResult:
+            res = await orig_exec(name, code, **kwargs)
+            backend.files.setdefault(name, {})["/sandbox/outputs/small1.txt"] = b"a" * 50
+            backend.files[name]["/sandbox/outputs/small2.txt"] = b"b" * 60  # exceeds 100 total
+            backend.files[name]["/sandbox/outputs/huge.bin"] = b"c" * 80  # exceeds 64 per-file
+            return res
+
+        backend.exec_python = _exec_and_emit  # type: ignore[method-assign]
+
+        res = json.loads(await tk.run_python("print('ok')", purpose="dotenv-and-caps"))
+        assert res["status"] == "success"
+        sb_name = mgr.sandbox_name()
+        assert "/sandbox/workspace/.env" in backend.files[sb_name]
+        assert "/sandbox/workspace/.env.local" in backend.files[sb_name]
+        assert "/sandbox/workspace/private.pem" not in backend.files[sb_name]
+        assert "/sandbox/workspace/id_rsa" not in backend.files[sb_name]
+        assert "/sandbox/workspace/link_to_env.txt" not in backend.files[sb_name]
+
+        assert (ws / "outputs" / "small1.txt").read_bytes() == b"a" * 50
+        assert not (ws / "outputs" / "small2.txt").exists()
+        assert not (ws / "outputs" / "huge.bin").exists()
+
+        # Host outputs/ symlink must be refused cleanly
+        ws_sym = tmp_path / "ws_sym"
+        ws_sym.mkdir()
+        outside_dir = tmp_path / "outside_dir"
+        outside_dir.mkdir()
+        (ws_sym / "outputs").symlink_to(outside_dir)
+
+        tk_sym = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=ws_sym,
+            workspace_sync=WorkspaceSyncMode.READ_WRITE,
+        )
+        await tk_sym.run_python("print('sym')", purpose="symlink-outputs")
+        assert list(outside_dir.iterdir()) == []
+
+        # Sync-OUT exception must not discard a successful ExecResult
+        async def _boom(*args: Any, **kwargs: Any) -> list[Path]:
+            raise RuntimeError("disk full")
+
+        with patch.object(tk, "_sync_workspace_out", side_effect=_boom):
+            isolated = json.loads(await tk.run_python("print('ok')", purpose="sync-err"))
+        assert isolated["status"] == "success"
+        assert isolated["exit_code"] == 0
+        assert "disk full" in isolated["workspace_sync_error"]
 
 
 # ── 6. OpenShellBackend policy YAML, CLI args, stream exec, lifecycle ────
@@ -1041,15 +1148,21 @@ class TestOpenShellBackend:
             stdout: str = ""
             stderr: str = ""
 
+        heartbeat_seen = threading.Event()
+
         class _FakeClient:
             def exec_stream(self, sandbox: str, command: list[str], **kwargs: Any):
-                time.sleep(0.08)
+                heartbeat_seen.wait(timeout=5.0)
                 yield _Chunk("stdout", b"A" * 500)
                 yield _Chunk("stderr", b"HTTP 429 Too Many Requests")
                 yield _Final(exit_code=1)
 
         backend = OpenShellBackend(client=_FakeClient())
         heartbeats: list[tuple[float, str]] = []
+
+        def _on_hb(elapsed: float, status: str) -> None:
+            heartbeats.append((elapsed, status))
+            heartbeat_seen.set()
 
         result = await backend.exec_python(
             "sb-abcdef012345",
@@ -1058,14 +1171,43 @@ class TestOpenShellBackend:
             python_bin="/opt/analytics-venv/bin/python",
             timeout_seconds=10,
             max_output_bytes=256,
-            heartbeat_interval_seconds=0,  # fire heartbeat immediately during sleep
-            on_heartbeat=lambda elapsed, status: heartbeats.append((elapsed, status)),
+            heartbeat_interval_seconds=0,
+            on_heartbeat=_on_hb,
         )
         assert result.exit_code == 1
         assert result.truncated is True
         assert result.recovery_hint is not None
         assert "429" in result.recovery_hint
         assert len(heartbeats) >= 1
+
+    async def test_backend_astral_unicode_and_lstat_list_files(self) -> None:
+        seen_scripts: list[str] = []
+
+        class _FakeClient:
+            def exec_stream(self, sandbox: str, command: list[str], **kwargs: Any):
+                seen_scripts.append(command[2])
+                yield SimpleNamespace(exit_code=0, stdout="[]", stderr="")
+
+        backend = OpenShellBackend(client=_FakeClient())
+        astral_dir = "/sandbox/data/📊_report"
+        await backend.list_files(
+            "sb-abcdef012345",
+            astral_dir,
+            workspace="default",
+            python_bin="/usr/bin/python3",
+        )
+        await backend.ensure_directories(
+            "sb-abcdef012345",
+            [astral_dir],
+            workspace="default",
+            python_bin="/usr/bin/python3",
+        )
+        assert "os.lstat" in seen_scripts[0]
+        assert "S_ISREG" in seen_scripts[0]
+        assert "\\ud83d" not in seen_scripts[0]
+        assert "📊_report" in seen_scripts[0]
+        assert "\\ud83d" not in seen_scripts[1]
+        assert "📊_report" in seen_scripts[1]
 
     async def test_exec_python_auto_stages_scripts_over_24_kib(self) -> None:
         @dataclass
@@ -1229,9 +1371,15 @@ class TestInstructionsAndArtifacts:
         assert "ghcr.io/astral-sh/uv:0.7" in dockerfile
         assert "node:22-bookworm-slim" in dockerfile
         assert "nvcr.io/nvidia/base/ubuntu:24.04" in dockerfile
+        assert "AS slim-base" in dockerfile
+        assert "AS analytics-base" in dockerfile
+        assert "AS office-base" in dockerfile
         assert "AS slim" in dockerfile
         assert "AS analytics" in dockerfile
         assert "AS office" in dockerfile
+        assert "FROM slim-base AS slim" in dockerfile
+        assert "FROM analytics-base AS analytics" in dockerfile
+        assert "FROM office-base AS office" in dockerfile
         assert "# syntax=" not in dockerfile
         assert "--no-seed" not in dockerfile
         assert "fonts-wqy-zenhei" in dockerfile
@@ -1259,6 +1407,8 @@ class TestInstructionsAndArtifacts:
             "AS office\n", 1
         )[0]
         assert "libatomic1" in office_builder
+        assert "sitecustomize.py" in office_builder
+        assert "_agno_sandbox_env.pth" in office_builder
         assert office_builder.index("libatomic1") < office_builder.index(
             "playwright install chromium-headless-shell"
         )
@@ -1270,12 +1420,16 @@ class TestInstructionsAndArtifacts:
         assert "/usr/local/bin/node-bin" in office_runtime
         assert 'export NODE_PATH="${NODE_PATH:-/usr/local/lib/node_modules}"' in office_runtime
         assert 'exec /usr/local/bin/node-bin "$@"' in office_runtime
-        assert "sitecustomize.py" in office_runtime
-        assert "_agno_sandbox_env.pth" in office_runtime
 
         workflow = yaml.safe_load(
             (repo_root / ".github/workflows/sandbox-image.yml").read_text(encoding="utf-8")
         )
+        assert workflow["permissions"] == {"contents": "read"}
+        assert "concurrency" in workflow
+        triggers = workflow.get("on") or workflow[True]
+        assert triggers["workflow_dispatch"]["inputs"]["push"]["default"] is False
+        assert ".github/workflows/sandbox-image.yml" in triggers["push"]["paths"]
+        assert ".github/workflows/sandbox-image.yml" in triggers["pull_request"]["paths"]
         matrix_entries = workflow["jobs"]["build-and-push"]["strategy"]["matrix"]["include"]
         targets = [entry["target"] for entry in matrix_entries]
         assert targets == ["slim", "analytics", "office"]

@@ -521,8 +521,9 @@ slide.shapes.title.text = "Office Runtime Smoke Test"
 pptx_path = Path("/sandbox/outputs/smoke.pptx")
 prs.save(str(pptx_path))
 
-# 2. Playwright headless Chromium launches and evaluates DOM
-os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/usr/local/share/pw-browsers")
+# 2. Verify Python startup (.pth) populated PLAYWRIGHT_BROWSERS_PATH and NODE_PATH automatically
+assert os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == "/usr/local/share/pw-browsers", os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+assert os.environ.get("NODE_PATH") == "/usr/local/lib/node_modules", os.environ.get("NODE_PATH")
 with sync_playwright() as pw:
     browser = pw.chromium.launch(
         headless=True,
@@ -542,7 +543,7 @@ with sync_playwright() as pw:
     finally:
         browser.close()
 
-# 3. Node.js resolves pptxgenjs and sharp via NODE_PATH
+# 3. Node.js wrapper resolves pptxgenjs and sharp even with a stripped environment
 node_out = subprocess.run(
     [
         "/usr/bin/node",
@@ -550,6 +551,7 @@ node_out = subprocess.run(
         "const PptxGenJS = require('pptxgenjs'); const sharp = require('sharp'); "
         "console.log(JSON.stringify({pptxgen: typeof PptxGenJS, sharp: typeof sharp}));",
     ],
+    env={"PATH": "/usr/bin:/bin"},
     check=True,
     capture_output=True,
     text=True,

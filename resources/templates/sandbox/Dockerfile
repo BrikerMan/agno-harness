@@ -11,6 +11,48 @@ RUN if [ -n "$NPM_REGISTRY" ]; then \
         npm install --no-audit --no-fund pptxgenjs@^3.12.0 sharp@^0.33.5; \
     fi
 
+# ── Shared OS-only runtime base stages (no /opt/analytics-venv duplication) ──
+FROM nvcr.io/nvidia/base/ubuntu:24.04 AS slim-base
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/analytics-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.12 \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && if ! id -u sandbox >/dev/null 2>&1; then \
+        groupadd --system sandbox && useradd --system --gid sandbox --create-home --home-dir /sandbox sandbox; \
+    fi \
+    && mkdir -p /sandbox/data /sandbox/outputs /sandbox/workspace \
+    && chown -R sandbox:sandbox /sandbox
+
+FROM slim-base AS analytics-base
+
+ENV MPLBACKEND=Agg
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        fonts-wqy-zenhei \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM analytics-base AS office-base
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/pw-browsers \
+    NODE_PATH=/usr/local/lib/node_modules
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libreoffice-impress \
+        poppler-utils \
+        fonts-noto-cjk \
+        fonts-dejavu-core \
+        fonts-liberation \
+        libatomic1 \
+        libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && fc-cache -f
+
 # ── Tier 1: slim ──────────────────────────────────────────────────────────
 FROM nvcr.io/nvidia/base/ubuntu:24.04 AS slim-builder
 
@@ -51,28 +93,12 @@ RUN uv venv --python /usr/bin/python3.12 /opt/analytics-venv && \
         tabulate \
         pyyaml \
         pydantic && \
-    uv pip freeze --python /opt/analytics-venv/bin/python > /opt/analytics-venv/PACKAGES.txt
+    uv pip freeze --python /opt/analytics-venv/bin/python > /opt/analytics-venv/PACKAGES.txt && \
+    chmod -R a+rX /opt/analytics-venv
 
-FROM nvcr.io/nvidia/base/ubuntu:24.04 AS slim
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PATH="/opt/analytics-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3.12 \
-        ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+FROM slim-base AS slim
 
 COPY --from=slim-builder /opt/analytics-venv /opt/analytics-venv
-
-RUN if ! id -u sandbox >/dev/null 2>&1; then \
-        groupadd --system sandbox && useradd --system --gid sandbox --create-home --home-dir /sandbox sandbox; \
-    fi && \
-    mkdir -p /sandbox/data /sandbox/outputs /sandbox/workspace && \
-    chown -R sandbox:sandbox /sandbox && \
-    chmod -R a+rX /opt/analytics-venv
 
 WORKDIR /sandbox
 USER sandbox
@@ -92,20 +118,12 @@ RUN UV_INDEX_FLAG=""; \
         matplotlib \
         pillow \
         scipy && \
-    uv pip freeze --python /opt/analytics-venv/bin/python > /opt/analytics-venv/PACKAGES.txt
+    uv pip freeze --python /opt/analytics-venv/bin/python > /opt/analytics-venv/PACKAGES.txt && \
+    chmod -R a+rX /opt/analytics-venv
 
-FROM slim AS analytics
-
-USER root
-
-ENV MPLBACKEND=Agg
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        fonts-wqy-zenhei \
-    && rm -rf /var/lib/apt/lists/*
+FROM analytics-base AS analytics
 
 COPY --from=analytics-builder /opt/analytics-venv /opt/analytics-venv
-RUN chmod -R a+rX /opt/analytics-venv
 
 WORKDIR /sandbox
 USER sandbox
@@ -128,15 +146,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         markitdown \
         pdfplumber && \
     uv pip freeze --python /opt/analytics-venv/bin/python > /opt/analytics-venv/PACKAGES.txt && \
+    /opt/analytics-venv/bin/python -c 'import pathlib, sysconfig; p = pathlib.Path(sysconfig.get_path("purelib")); code = "import os\nos.environ.setdefault(\"PLAYWRIGHT_BROWSERS_PATH\", \"/usr/local/share/pw-browsers\")\nos.environ.setdefault(\"NODE_PATH\", \"/usr/local/lib/node_modules\")\n"; (p / "sitecustomize.py").write_text(code, encoding="utf-8"); (p / "_agno_sandbox_env.pth").write_text("import os; os.environ.setdefault(\"PLAYWRIGHT_BROWSERS_PATH\", \"/usr/local/share/pw-browsers\"); os.environ.setdefault(\"NODE_PATH\", \"/usr/local/lib/node_modules\")\n", encoding="utf-8")' && \
     mkdir -p /usr/local/share/pw-browsers && \
-    /opt/analytics-venv/bin/playwright install chromium-headless-shell
+    /opt/analytics-venv/bin/playwright install chromium-headless-shell && \
+    chmod -R a+rX /opt/analytics-venv /usr/local/share/pw-browsers && \
+    find /usr/local/share/pw-browsers -name 'chrome-headless-shell' -exec chmod a+rx {} +
 
-FROM analytics AS office
-
-USER root
-
-ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/pw-browsers \
-    NODE_PATH=/usr/local/lib/node_modules
+FROM office-base AS office
 
 COPY --from=office-builder /opt/analytics-venv /opt/analytics-venv
 COPY --from=office-builder /usr/local/share/pw-browsers /usr/local/share/pw-browsers
@@ -148,21 +164,10 @@ RUN printf '%s\n' \
         'export NODE_PATH="${NODE_PATH:-/usr/local/lib/node_modules}"' \
         'exec /usr/local/bin/node-bin "$@"' \
         > /usr/bin/node && \
-    /opt/analytics-venv/bin/python -c 'import pathlib, sysconfig; p = pathlib.Path(sysconfig.get_path("purelib")); code = "import os\nos.environ.setdefault(\"PLAYWRIGHT_BROWSERS_PATH\", \"/usr/local/share/pw-browsers\")\nos.environ.setdefault(\"NODE_PATH\", \"/usr/local/lib/node_modules\")\n"; (p / "sitecustomize.py").write_text(code, encoding="utf-8"); (p / "_agno_sandbox_env.pth").write_text("import os; os.environ.setdefault(\"PLAYWRIGHT_BROWSERS_PATH\", \"/usr/local/share/pw-browsers\"); os.environ.setdefault(\"NODE_PATH\", \"/usr/local/lib/node_modules\")\n", encoding="utf-8")' && \
-    apt-get update && apt-get install -y --no-install-recommends \
-        libreoffice-impress \
-        poppler-utils \
-        fonts-noto-cjk \
-        fonts-dejavu-core \
-        fonts-liberation \
-        libatomic1 \
-        libstdc++6 \
-    && /opt/analytics-venv/bin/playwright install-deps chromium-headless-shell \
-    && rm -rf /var/lib/apt/lists/* \
-    && chmod -R a+rX /opt/analytics-venv /usr/local/share/pw-browsers /usr/local/lib/node_modules \
-    && chmod a+rx /usr/bin/node /usr/local/bin/node-bin \
-    && find /usr/local/share/pw-browsers -name 'chrome-headless-shell' -exec chmod a+rx {} + \
-    && fc-cache -f
+    /opt/analytics-venv/bin/playwright install-deps chromium-headless-shell && \
+    rm -rf /var/lib/apt/lists/* && \
+    chmod -R a+rX /usr/local/lib/node_modules && \
+    chmod a+rx /usr/bin/node /usr/local/bin/node-bin
 
 WORKDIR /sandbox
 USER sandbox

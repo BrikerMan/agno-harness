@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import posixpath
 import re
+import socket
 from enum import StrEnum
 from typing import Any
 
@@ -130,11 +131,18 @@ def _validate_endpoint_host(raw: str) -> str:
     if len(domain) > 253 or domain.startswith(".") or domain.endswith("."):
         raise ValueError(f"Endpoint host {raw!r} is not a valid domain name.")
 
-    # Reject IP literals (IPv4 or IPv6)
+    # Reject IP literals (IPv4, IPv6, and legacy inet_aton forms like 0x7f.0.0.1 / 0177.0.0.1)
     bare_ip = domain.strip("[]")
     try:
         ipaddress.ip_address(bare_ip)
     except ValueError:
+        pass
+    else:
+        raise ValueError(f"Endpoint host {raw!r} must be a domain name, not an IP address.")
+
+    try:
+        socket.inet_aton(bare_ip)
+    except OSError:
         pass
     else:
         raise ValueError(f"Endpoint host {raw!r} must be a domain name, not an IP address.")
@@ -144,11 +152,7 @@ def _validate_endpoint_host(raw: str) -> str:
         raise ValueError(
             f"Endpoint host {raw!r} must include at least two domain labels (e.g. 'api.example.com')."
         )
-    if wildcard and len(labels) < 2:
-        raise ValueError(
-            f"Wildcard host {raw!r} must specify a domain and TLD (e.g. '*.example.com')."
-        )
-    if all(label.isdigit() for label in labels):
+    if labels[-1].isdigit() or all(label.isdigit() for label in labels):
         raise ValueError(f"Endpoint host {raw!r} must be a domain name, not a numeric address.")
     if not all(_HOSTNAME_LABEL_RE.match(label) for label in labels):
         raise ValueError(f"Endpoint host {raw!r} contains invalid hostname labels.")
@@ -313,6 +317,7 @@ class SandboxConfig(BaseModel):
                 "/usr/bin/python3.12",
                 "/usr/bin/python3",
                 "/usr/bin/node",
+                "/usr/local/bin/node-bin",
             ],
             "preinstalled_packages": list(OFFICE_PREINSTALLED_PACKAGES),
         }

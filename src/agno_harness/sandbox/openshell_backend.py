@@ -38,16 +38,20 @@ _LIST_FILES_SCRIPT_TEMPLATE = """\
 import datetime
 import json
 import os
+import stat
 
 root = {root_literal}
 entries = []
 if os.path.isdir(root):
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
         for fname in filenames:
             full = os.path.join(dirpath, fname)
             try:
-                st = os.stat(full)
+                st = os.lstat(full)
             except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             mtime = datetime.datetime.fromtimestamp(
                 st.st_mtime, tz=datetime.timezone.utc
@@ -526,7 +530,7 @@ class OpenShellBackend:
                     tmp_path.unlink(missing_ok=True)
             exec_code = (
                 "import os, runpy\n"
-                f"_p = {json.dumps(remote_script)}\n"
+                f"_p = {remote_script!r}\n"
                 "try:\n"
                 "    runpy.run_path(_p, run_name='__main__')\n"
                 "finally:\n"
@@ -540,6 +544,14 @@ class OpenShellBackend:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         started = time.monotonic()
+        stream_ref: list[Any] = []
+        stop_reading = threading.Event()
+
+        def _safe_put(item: tuple[str, Any]) -> None:
+            if loop.is_closed():
+                return
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(queue.put_nowait, item)
 
         def _worker() -> None:
             try:
@@ -550,17 +562,25 @@ class OpenShellBackend:
                     workdir=workdir,
                     timeout_seconds=timeout_seconds,
                 )
+                stream_ref.append(stream)
                 for item in stream:
-                    loop.call_soon_threadsafe(queue.put_nowait, ("item", item))
-                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+                    if stop_reading.is_set():
+                        break
+                    _safe_put(("item", item))
+                _safe_put(("done", None))
             except Exception as exc:
-                loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+                if not stop_reading.is_set():
+                    _safe_put(("error", exc))
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
 
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
+        stdout_bytes = 0
+        stderr_bytes = 0
+        stream_cap = max_output_bytes + 1
+        capped_truncated = False
         final_exit_code: int | None = None
         final_stdout: str | None = None
         final_stderr: str | None = None
@@ -568,61 +588,91 @@ class OpenShellBackend:
         next_heartbeat = started + heartbeat_interval_seconds
         deadline = started + timeout_seconds
 
-        while True:
-            now = time.monotonic()
-            remaining = deadline - now
-            if remaining <= 0:
-                timed_out = True
-                break
+        async def _maybe_fire_heartbeat(now_ts: float) -> None:
+            nonlocal next_heartbeat
+            if on_heartbeat is not None and now_ts >= next_heartbeat:
+                elapsed_so_far = now_ts - started
+                status_msg = f"running ({elapsed_so_far:.0f}s elapsed)"
+                maybe_coro = on_heartbeat(elapsed_so_far, status_msg)
+                if inspect.isawaitable(maybe_coro):
+                    await maybe_coro
+                next_heartbeat = now_ts + heartbeat_interval_seconds
 
-            wait_slice = remaining
-            if on_heartbeat is not None:
-                hb_wait = max(0.05, next_heartbeat - now)
-                wait_slice = min(wait_slice, hb_wait)
-
-            try:
-                kind, payload = await asyncio.wait_for(queue.get(), timeout=wait_slice)
-            except TimeoutError:
+        try:
+            while True:
                 now = time.monotonic()
-                if now >= deadline:
+                remaining = deadline - now
+                if remaining <= 0:
                     timed_out = True
                     break
-                if on_heartbeat is not None and now >= next_heartbeat:
-                    elapsed_so_far = now - started
-                    status_msg = f"running ({elapsed_so_far:.0f}s elapsed)"
-                    maybe_coro = on_heartbeat(elapsed_so_far, status_msg)
-                    if inspect.isawaitable(maybe_coro):
-                        await maybe_coro
-                    next_heartbeat = now + heartbeat_interval_seconds
-                continue
 
-            if kind == "item":
-                if hasattr(payload, "stream") and hasattr(payload, "data"):
-                    raw_data = payload.data
-                    data_bytes = (
-                        raw_data
-                        if isinstance(raw_data, (bytes, bytearray))
-                        else str(raw_data).encode("utf-8", errors="replace")
-                    )
-                    if payload.stream == "stderr":
-                        stderr_chunks.append(bytes(data_bytes))
-                    else:
-                        stdout_chunks.append(bytes(data_bytes))
-                elif hasattr(payload, "exit_code"):
-                    final_exit_code = int(payload.exit_code)
-                    if getattr(payload, "stdout", None):
-                        final_stdout = str(payload.stdout)
-                    if getattr(payload, "stderr", None):
-                        final_stderr = str(payload.stderr)
-            elif kind == "error":
-                err_msg = str(payload)
-                if "deadline" in err_msg.lower() or "timed out" in err_msg.lower():
-                    timed_out = True
-                    stderr_chunks.append(err_msg.encode("utf-8", errors="replace"))
+                await _maybe_fire_heartbeat(now)
+
+                wait_slice = remaining
+                if on_heartbeat is not None:
+                    hb_wait = max(0.05, next_heartbeat - time.monotonic())
+                    wait_slice = min(wait_slice, hb_wait)
+
+                try:
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=wait_slice)
+                except TimeoutError:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        timed_out = True
+                        break
+                    await _maybe_fire_heartbeat(now)
+                    continue
+
+                if kind == "item":
+                    if hasattr(payload, "stream") and hasattr(payload, "data"):
+                        raw_data = payload.data
+                        data_bytes = (
+                            bytes(raw_data)
+                            if isinstance(raw_data, (bytes, bytearray))
+                            else str(raw_data).encode("utf-8", errors="replace")
+                        )
+                        if payload.stream == "stderr":
+                            if stderr_bytes < stream_cap:
+                                keep = data_bytes[: stream_cap - stderr_bytes]
+                                stderr_chunks.append(keep)
+                                stderr_bytes += len(keep)
+                                if len(keep) < len(data_bytes):
+                                    capped_truncated = True
+                            else:
+                                capped_truncated = True
+                        else:
+                            if stdout_bytes < stream_cap:
+                                keep = data_bytes[: stream_cap - stdout_bytes]
+                                stdout_chunks.append(keep)
+                                stdout_bytes += len(keep)
+                                if len(keep) < len(data_bytes):
+                                    capped_truncated = True
+                            else:
+                                capped_truncated = True
+                    elif hasattr(payload, "exit_code"):
+                        final_exit_code = int(payload.exit_code)
+                        if getattr(payload, "stdout", None):
+                            final_stdout = str(payload.stdout)
+                        if getattr(payload, "stderr", None):
+                            final_stderr = str(payload.stderr)
+                elif kind == "error":
+                    err_msg = str(payload)
+                    if "deadline" in err_msg.lower() or "timed out" in err_msg.lower():
+                        timed_out = True
+                        stderr_chunks.append(err_msg.encode("utf-8", errors="replace"))
+                        break
+                    raise payload
+                elif kind == "done":
                     break
-                raise payload
-            elif kind == "done":
-                break
+        finally:
+            stop_reading.set()
+            if stream_ref:
+                stream_obj = stream_ref[0]
+                for closer_name in ("cancel", "close"):
+                    closer = getattr(stream_obj, closer_name, None)
+                    if callable(closer):
+                        with contextlib.suppress(Exception):
+                            closer()
 
         elapsed = time.monotonic() - started
         if not stdout_chunks and final_stdout:
@@ -639,6 +689,7 @@ class OpenShellBackend:
         stdout_text, stderr_text, truncated = _truncate_streams(
             stdout_chunks, stderr_chunks, max_output_bytes
         )
+        truncated = truncated or capped_truncated
         recovery_hint = detect_recovery_hint(
             exit_code, stdout_text, stderr_text, timed_out=timed_out
         )
@@ -660,7 +711,7 @@ class OpenShellBackend:
         python_bin: str,
     ) -> list[SandboxFileInfo]:
         clean_dir = validate_sandbox_subpath(directory, directory, allow_root=True)
-        script = _LIST_FILES_SCRIPT_TEMPLATE.format(root_literal=json.dumps(clean_dir))
+        script = _LIST_FILES_SCRIPT_TEMPLATE.format(root_literal=repr(clean_dir))
         result = await self.exec_python(
             name,
             script,
@@ -701,9 +752,7 @@ class OpenShellBackend:
         )
         if not clean_dirs:
             return
-        script = (
-            f"import os\nfor d in {json.dumps(clean_dirs)}:\n    os.makedirs(d, exist_ok=True)\n"
-        )
+        script = f"import os\nfor d in {clean_dirs!r}:\n    os.makedirs(d, exist_ok=True)\n"
         res = await self.exec_python(
             name,
             script,
@@ -748,7 +797,7 @@ class OpenShellBackend:
                 with contextlib.suppress(Exception):
                     await self.exec_python(
                         name,
-                        f"import os; os.makedirs({json.dumps(parent_dir)}, exist_ok=True)",
+                        f"import os; os.makedirs({parent_dir!r}, exist_ok=True)",
                         workspace=workspace,
                         python_bin="/usr/bin/python3",
                         timeout_seconds=15,

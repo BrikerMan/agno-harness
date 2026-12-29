@@ -6,7 +6,8 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from ..runtime.scope import current_scope
@@ -30,8 +31,10 @@ class SandboxSessionManager:
         self.config = config
         self.backend = backend
         self._clock = clock
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._tracked: set[str] = set()
         self._last_active: dict[str, float] = {}
+        self._active_counts: dict[str, int] = {}
         self._generations: dict[str, int] = {}
         self._reaper_task: asyncio.Task[None] | None = None
 
@@ -74,6 +77,25 @@ class SandboxSessionManager:
         """Record recent activity for ``name`` to defer idle stopping."""
         self._last_active[name] = self._clock()
 
+    @contextlib.contextmanager
+    def mark_active(self, name: str) -> Iterator[None]:
+        """Track an in-flight execution on ``name`` so the idle reaper never stops it."""
+        self._active_counts[name] = self._active_counts.get(name, 0) + 1
+        self.touch(name)
+        try:
+            yield
+        finally:
+            remaining = self._active_counts.get(name, 0) - 1
+            if remaining <= 0:
+                self._active_counts.pop(name, None)
+            else:
+                self._active_counts[name] = remaining
+            self.touch(name)
+
+    def is_active(self, name: str) -> bool:
+        """Return True while one or more executions are currently in flight on ``name``."""
+        return self._active_counts.get(name, 0) > 0
+
     async def ensure_ready(
         self,
         *,
@@ -96,6 +118,7 @@ class SandboxSessionManager:
                 raise RuntimeError(
                     f"Sandbox {name!r} is in unexpected state {state!r}; cannot ensure readiness."
                 )
+            self._tracked.add(name)
             self._last_active[name] = self._clock()
             return name
 
@@ -120,14 +143,14 @@ class SandboxSessionManager:
         target_rel = dest_name if dest_name is not None else src.name
         sandbox_path = validate_sandbox_subpath(target_rel, self.config.data_dir)
         name = await self.ensure_ready(user_id=user_id, thread_id=thread_id)
-        uploaded = await self.backend.upload_file(
-            name,
-            src,
-            sandbox_path,
-            workspace=self.config.workspace,
-            allowed_root=self.config.data_dir,
-        )
-        self.touch(name)
+        with self.mark_active(name):
+            uploaded = await self.backend.upload_file(
+                name,
+                src,
+                sandbox_path,
+                workspace=self.config.workspace,
+                allowed_root=self.config.data_dir,
+            )
         return uploaded
 
     async def stop_idle_sandboxes(self) -> list[str]:
@@ -139,12 +162,14 @@ class SandboxSessionManager:
         candidates = [
             name
             for name, last_ts in list(self._last_active.items())
-            if (now - last_ts) >= self.config.idle_stop_seconds
+            if (now - last_ts) >= self.config.idle_stop_seconds and not self.is_active(name)
         ]
         stopped: list[str] = []
         for name in candidates:
             lock = self._lock_for(name)
             async with lock:
+                if self.is_active(name):
+                    continue
                 last_ts = self._last_active.get(name)
                 if last_ts is None or (self._clock() - last_ts) < self.config.idle_stop_seconds:
                     continue
@@ -190,12 +215,13 @@ class SandboxSessionManager:
         async with lock:
             await self.backend.delete_sandbox(session_key, workspace=self.config.workspace)
             self._last_active.pop(session_key, None)
+            self._active_counts.pop(session_key, None)
+            self._tracked.discard(session_key)
             self._generations[session_key] = self._generations.get(session_key, 0) + 1
-        self._locks.pop(session_key, None)
 
     async def cleanup_all(self) -> list[str]:
         """Delete all tracked sandboxes and clear tracking state."""
-        names = sorted(set(self._last_active) | set(self._locks))
+        names = sorted(self._tracked | set(self._last_active))
         for name in names:
             await self.cleanup(name)
         return names

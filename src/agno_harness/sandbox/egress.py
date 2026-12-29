@@ -126,6 +126,13 @@ class EgressGuard:
         else:
             raise ValueError(f"Raw IP addresses are not allowed for dynamic egress: {raw_host!r}")
 
+        try:
+            socket.inet_aton(bare)
+        except OSError:
+            pass
+        else:
+            raise ValueError(f"Raw IP addresses are not allowed for dynamic egress: {raw_host!r}")
+
         if host.startswith(".") or host.endswith(".") or len(host) > 253:
             raise ValueError(f"Malformed egress hostname: {raw_host!r}")
 
@@ -139,7 +146,7 @@ class EgressGuard:
             raise ValueError(
                 f"Single-label hostname {raw_host!r} is not allowed for dynamic egress."
             )
-        if all(label.isdigit() for label in labels):
+        if labels[-1].isdigit() or all(label.isdigit() for label in labels):
             raise ValueError(f"Numeric hostname {raw_host!r} is not allowed for dynamic egress.")
         if not all(_HOSTNAME_LABEL_RE.match(label) for label in labels):
             raise ValueError(f"Malformed egress hostname: {raw_host!r}")

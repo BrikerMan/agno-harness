@@ -48,7 +48,8 @@ agent = Agent(
     model=model(),
     tools=[sandbox_toolkit],
 )
-runtime = AgentRuntime(agent=agent, modules=[SandboxBridgeModule()])
+runtime = AgentRuntime(agent=agent)
+runtime.register_module(SandboxBridgeModule())
 
 # Host-side staging before or during a session (not exposed as an LLM tool):
 await sandbox_toolkit.stage_file("uploads/sales_q1.csv", user_id="u1", thread_id="t1")
@@ -102,8 +103,9 @@ sandbox_toolkit = OpenShellSandboxToolkit(
 
 - **Fail-closed**: Enabling `workspace_sync` without `host_workspace_dir` raises `ValueError`.
 - **Minimal LLM tool surface**: `OpenShellSandboxToolkit` registers strictly `run_python` and `export_artifact` (plus conditional `request_egress_domain` only when `SCOPED_EGRESS` and dynamic egress are enabled). Agents inspect `/sandbox/workspace`, `/sandbox/data`, and `/sandbox/outputs` directly inside `run_python` (via `Path.rglob`, `ls`/`head`/`wc -l`, or `duckdb`/`pandas` previews) in one round-trip, while `WorkspaceToolkit` handles host workspace reads.
-- **Incremental Sync-IN (`READ_ONLY` & `READ_WRITE`)**: Before `run_python`, only new or changed files under `host_workspace_dir` (including nested subdirectories) are uploaded to `/sandbox/workspace/`, and newly synced paths (up to 20) are returned in `run_python`'s `synced_workspace_files` field. Secret files (`.env`, `*.pem`, `*.key`, `credentials.json`, etc., while allowing `.env.example`/`.env.sample`), VCS/cache folders (`.git`, `.venv`, `node_modules`, `__pycache__`), symlinks escaping the root, and files exceeding `workspace_max_file_bytes` / `workspace_max_total_bytes` are automatically excluded. If a sandbox is recreated, its sync snapshot resets automatically.
-- **Incremental Sync-OUT (`READ_WRITE` only)**: After `run_python`, new or modified files written under `/sandbox/outputs/` (including nested subdirectories) are downloaded to `{host_workspace_dir}/outputs/` (and `outputs/` is skipped during Sync-IN to prevent feedback loops).
+- **Incremental Sync-IN (`READ_ONLY` & `READ_WRITE`)**: Before `run_python`, only new or changed files under `host_workspace_dir` (including nested subdirectories) are uploaded to `/sandbox/workspace/`, and newly synced paths (up to 20) are returned in `run_python`'s `synced_workspace_files` field. Secret files (`.env`, `*.pem`, `*.key`, `credentials.json`, etc., while allowing `.env.example`/`.env.sample`), VCS/cache folders (`.git`, `.venv`, `node_modules`, `__pycache__`), all file and directory symlinks, and files exceeding `workspace_max_file_bytes` / `workspace_max_total_bytes` are automatically excluded. If a sandbox is recreated, its sync snapshot resets automatically.
+- **Opt-in `.env` syncing (`workspace_allow_dotenv=True`)**: Defaults to `False` (fail-closed). If a workflow genuinely needs a workspace `.env` file inside the sandbox, pass `workspace_allow_dotenv=True` (still blocking `.git/`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, symlinks, and oversized files) and pair it with least-privilege read-only API keys plus `SandboxMode.SCOPED_EGRESS` endpoint allowlists.
+- **Incremental Sync-OUT (`READ_WRITE` only)**: After `run_python`, new or modified files written under `/sandbox/outputs/` (including nested subdirectories, capped by `workspace_max_file_bytes` / `workspace_max_total_bytes` and skipping symlinks) are downloaded to `{host_workspace_dir}/outputs/` (and `outputs/` is skipped during Sync-IN to prevent feedback loops).
 - **Large Python scripts (> 24 KiB)**: `OpenShellBackend.exec_python` transparently uploads scripts exceeding 24 KiB to a temporary file under `/tmp` and runs them via `runpy.run_path` (cleaning up afterwards), avoiding OpenShell gRPC's 32 KiB command-argument limit with zero overhead for smaller scripts.
 
 - Start `sessions.start_reaper(interval_seconds=60.0)` during app startup and `await sessions.stop_reaper()` on shutdown to automatically stop idle sandboxes while keeping `/sandbox/data` and `/sandbox/outputs` intact across wake-ups.
@@ -115,7 +117,7 @@ sandbox_toolkit = OpenShellSandboxToolkit(
 
 On an Ubuntu host running Docker and the OpenShell CLI/gateway:
 
-```bash
+```python
 # Verify CLI, SDK, gateway health, and image presence from Python:
 report = await backend.preflight_check(config)
 assert report.ok, report.errors
