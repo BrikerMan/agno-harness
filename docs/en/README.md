@@ -49,6 +49,7 @@ Cookbook index: [00-agent-cookbook/README.md](00-agent-cookbook/README.md)
 7. [07 Skills and JIT](02-interactions/07-skills-and-jit.md)
 8. [08 Streaming artifacts](02-interactions/08-streaming-artifacts.md)
 9. [09 Continuous learning and living playbooks](02-interactions/09-learning-and-playbook.md)
+10. [10 Isolated Python sandbox (OpenShell)](02-interactions/10-openshell-sandbox.md)
 
 ### 2.3 Channels
 
