@@ -4,12 +4,11 @@ FROM node:22-bookworm-slim AS node-builder
 
 ARG NPM_REGISTRY=""
 
-WORKDIR /opt/pptx-engine
-COPY pptx/package.json ./package.json
+WORKDIR /opt/node-pkgs
 RUN if [ -n "$NPM_REGISTRY" ]; then \
-        npm install --omit=dev --no-audit --no-fund --registry="$NPM_REGISTRY"; \
+        npm install --no-audit --no-fund --registry="$NPM_REGISTRY" pptxgenjs@^3.12.0 sharp@^0.33.5; \
     else \
-        npm install --omit=dev --no-audit --no-fund; \
+        npm install --no-audit --no-fund pptxgenjs@^3.12.0 sharp@^0.33.5; \
     fi
 
 # ── Tier 1: slim ──────────────────────────────────────────────────────────
@@ -136,13 +135,13 @@ FROM analytics AS office
 
 USER root
 
-ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/pw-browsers
+ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/pw-browsers \
+    NODE_PATH=/usr/local/lib/node_modules
 
 COPY --from=office-builder /opt/analytics-venv /opt/analytics-venv
 COPY --from=office-builder /usr/local/share/pw-browsers /usr/local/share/pw-browsers
 COPY --from=node-builder /usr/local/bin/node /usr/bin/node
-COPY --from=node-builder /opt/pptx-engine/node_modules /usr/local/share/agno-sandbox/pptx/node_modules
-COPY pptx/ /usr/local/share/agno-sandbox/pptx/
+COPY --from=node-builder /opt/node-pkgs/node_modules /usr/local/lib/node_modules
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libreoffice-impress \
@@ -154,8 +153,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libstdc++6 \
     && /opt/analytics-venv/bin/playwright install-deps chromium-headless-shell \
     && rm -rf /var/lib/apt/lists/* \
-    && chmod -R a+rX /opt/analytics-venv /usr/local/share/pw-browsers /usr/local/share/agno-sandbox/pptx \
-    && chmod a+rx /usr/bin/node /usr/local/share/agno-sandbox/pptx/extract_and_build.py /usr/local/share/agno-sandbox/pptx/compile_pptx.mjs \
+    && chmod -R a+rX /opt/analytics-venv /usr/local/share/pw-browsers /usr/local/lib/node_modules \
+    && chmod a+rx /usr/bin/node \
     && find /usr/local/share/pw-browsers -name 'chrome-headless-shell' -exec chmod a+rx {} + \
     && fc-cache -f
 

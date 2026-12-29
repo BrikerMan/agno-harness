@@ -28,7 +28,6 @@ from agno_harness.sandbox import (
     SandboxBridgeModule,
     SandboxConfig,
     SandboxSessionManager,
-    inspect_pptx_editability,
 )
 
 LIVE_ENABLED = os.environ.get("AGNO_HARNESS_OPENSHELL_LIVE") == "1"
@@ -486,10 +485,10 @@ print(total)
 
 @pytest.mark.skipif(
     not os.environ.get("AGNO_HARNESS_OPENSHELL_OFFICE_IMAGE"),
-    reason="Set AGNO_HARNESS_OPENSHELL_OFFICE_IMAGE to run Scenario 9 (:office native PPTX live test).",
+    reason="Set AGNO_HARNESS_OPENSHELL_OFFICE_IMAGE to run Scenario 9 (:office runtime smoke test).",
 )
-async def test_live_9_office_native_editable_pptx_and_visual_render(tmp_path: Path) -> None:
-    """Scenario 9: Real :office compute-only sandbox compiles native-editable PPTX + LibreOffice PNG QA."""
+async def test_live_9_office_runtime_smoke(tmp_path: Path) -> None:
+    """Scenario 9: Generic :office compute-only runtime smoke (python-pptx, Playwright, Node+pptxgenjs, LibreOffice)."""
     office_image = os.environ["AGNO_HARNESS_OPENSHELL_OFFICE_IMAGE"]
     backend = OpenShellBackend()
     cfg = SandboxConfig.office_preset(
@@ -499,148 +498,107 @@ async def test_live_9_office_native_editable_pptx_and_visual_render(tmp_path: Pa
         exec_timeout_seconds=180,
     )
     mgr = SandboxSessionManager(cfg, backend)
-    artifact_dir = tmp_path / "artifacts"
-    toolkit = OpenShellSandboxToolkit(mgr, artifact_root_dir=artifact_dir)
     tid = _unique_thread("office")
     sb_name = mgr.sandbox_name(user_id="live-u", thread_id=tid)
 
-    # Create sample PNGs on host and stage alongside a rich 2-slide 1280x720 HTML deck
-    html_file = tmp_path / "deck.html"
-    deck_html = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<title>Quarterly Analytics Deck</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: #0f172a; font-family: "Noto Sans CJK SC", sans-serif; }
-  section.slide { position: relative; width: 1280px; height: 720px; overflow: hidden; background: #0f172a; }
-  .bg { position: absolute; inset: 0; width: 1280px; height: 720px; object-fit: cover; }
-  .scrim { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(15, 23, 42, 0.15) 0%, rgba(15, 23, 42, 0.88) 100%); }
-  .pill { position: absolute; top: 56px; left: 64px; width: 240px; height: 38px; border-radius: 19px; background: rgba(14, 165, 233, 0.25); border: 1px solid rgba(56, 189, 248, 0.6); }
-  .pill-text { position: absolute; top: 64px; left: 82px; width: 210px; height: 24px; color: #7dd3fc; font-size: 16px; font-weight: 700; }
-  .title { position: absolute; top: 120px; left: 64px; width: 920px; height: 80px; color: #f8fafc; font-size: 48px; font-weight: 700; }
-  .subtitle { position: absolute; top: 216px; left: 64px; width: 840px; height: 48px; color: #cbd5e1; font-size: 22px; }
-  .kpi { position: absolute; top: 470px; width: 350px; height: 170px; border-radius: 16px; background: rgba(30, 41, 59, 0.85); border: 1px solid rgba(148, 163, 184, 0.3); }
-  .kpi1 { left: 64px; } .kpi2 { left: 465px; } .kpi3 { left: 866px; }
-  .kpi-label { position: absolute; top: 494px; width: 300px; height: 28px; color: #94a3b8; font-size: 16px; }
-  .kpi-val { position: absolute; top: 536px; width: 300px; height: 56px; color: #38bdf8; font-size: 40px; font-weight: 700; }
-  .card { position: absolute; top: 112px; height: 540px; border-radius: 16px; background: #1e293b; border: 1px solid #334155; }
-  .left-card { left: 64px; width: 580px; }
-  .right-card { left: 676px; width: 540px; }
-  .photo { position: absolute; top: 140px; left: 704px; width: 484px; height: 210px; border-radius: 12px; object-fit: cover; }
-  .chart { position: absolute; top: 168px; left: 88px; width: 532px; height: 450px; }
-  .tbl { position: absolute; top: 380px; left: 704px; width: 484px; height: 240px; }
-</style>
-</head>
-<body>
-  <section class="slide">
-    <img class="bg" data-bg-img="1" src="hero.png" />
-    <div class="scrim" data-box="1"></div>
-    <div class="pill" data-box="1"></div>
-    <div class="pill-text" data-text="1">2026 Q1 季度分析报告</div>
-    <div class="title" data-text="1">产品增长与留存复盘</div>
-    <div class="subtitle" data-text="1">原生可编辑 PowerPoint 引擎端到端验收演示</div>
-    <div class="kpi kpi1" data-box="1"></div>
-    <div class="kpi-label" style="left:88px" data-text="1">季度总营收</div>
-    <div class="kpi-val" style="left:88px" data-text="1">$4.82M</div>
-    <div class="kpi kpi2" data-box="1"></div>
-    <div class="kpi-label" style="left:489px" data-text="1">活跃留存率</div>
-    <div class="kpi-val" style="left:489px" data-text="1">68.4%</div>
-    <div class="kpi kpi3" data-box="1"></div>
-    <div class="kpi-label" style="left:890px" data-text="1">净推荐值 NPS</div>
-    <div class="kpi-val" style="left:890px" data-text="1">+54</div>
-  </section>
-  <section class="slide">
-    <div style="position:absolute;top:40px;left:64px;width:900px;height:48px;color:#f8fafc;font-size:32px;font-weight:700;" data-text="1">分渠道增长趋势与核心指标</div>
-    <div class="card left-card" data-box="1"></div>
-    <div style="position:absolute;top:128px;left:88px;width:400px;height:28px;color:#e2e8f0;font-size:18px;font-weight:700;" data-text="1">月度新增用户（原生图表）</div>
-    <div class="chart" data-chart='{"type":"column","title":"Monthly Active Growth","categories":["Jan","Feb","Mar"],"series":[{"name":"Organic","values":[120,165,210],"color":"#38BDF8"},{"name":"Referral","values":[45,70,98],"color":"#A78BFA"}],"options":{"dark":true,"showValue":true}}'></div>
-    <div class="card right-card" data-box="1"></div>
-    <img class="photo" data-img="1" src="card_photo.png" />
-    <div class="tbl" data-table='{"dark":true,"headers":["渠道","转化率","环比"],"rows":[["Organic","6.8%","+1.2%"],["Referral","9.4%","+2.1%"],["Partner","5.1%","+0.6%"]]}'></div>
-    <div style="position:absolute;top:668px;left:64px;width:900px;height:24px;color:#94a3b8;font-size:13px;" data-text="1">所有图形、渐变蒙版、图片、图表与表格均为独立原生 OOXML 对象</div>
-  </section>
-</body>
-</html>
-"""
-    html_file.write_text(deck_html, encoding="utf-8")
-
     try:
         await mgr.ensure_ready(user_id="live-u", thread_id=tid)
-        await toolkit.stage_file(html_file, dest_name="deck.html", user_id="live-u", thread_id=tid)
 
-        # Generate hero.png and card_photo.png inside /sandbox/data and compile + render QA
-        run_code = """
-import json, subprocess
-from PIL import Image, ImageDraw
+        smoke_code = """
+import json, os, subprocess
+from pathlib import Path
+from pptx import Presentation
+from playwright.sync_api import sync_playwright
 
-hero = Image.new("RGB", (1600, 900), (15, 23, 42))
-d1 = ImageDraw.Draw(hero)
-d1.ellipse([200, 100, 1400, 800], fill=(14, 116, 144))
-hero.save("/sandbox/data/hero.png")
+# 1. python-pptx creates a valid PPTX
+prs = Presentation()
+slide = prs.slides.add_slide(prs.slide_layouts[0])
+slide.shapes.title.text = "Office Runtime Smoke Test"
+pptx_path = Path("/sandbox/outputs/smoke.pptx")
+prs.save(str(pptx_path))
 
-photo = Image.new("RGB", (900, 500), (30, 58, 138))
-d2 = ImageDraw.Draw(photo)
-d2.rectangle([80, 60, 820, 440], fill=(56, 189, 248))
-photo.save("/sandbox/data/card_photo.png")
+# 2. Playwright headless Chromium launches and evaluates DOM
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/usr/local/share/pw-browsers")
+with sync_playwright() as pw:
+    browser = pw.chromium.launch(
+        headless=True,
+        args=[
+            "--no-sandbox",
+            "--no-zygote",
+            "--single-process",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--disable-setuid-sandbox",
+        ],
+    )
+    try:
+        page = browser.new_page(viewport={"width": 640, "height": 360})
+        page.set_content("<html><body><h1 id='ok'>chromium-ok</h1></body></html>")
+        heading = page.locator("#ok").inner_text()
+    finally:
+        browser.close()
 
-proc = subprocess.run(
+# 3. Node.js resolves pptxgenjs and sharp via NODE_PATH
+node_out = subprocess.run(
     [
-        "/opt/analytics-venv/bin/python",
-        "/usr/local/share/agno-sandbox/pptx/extract_and_build.py",
-        "/sandbox/data/deck.html",
-        "/sandbox/outputs/deck.pptx",
-        "--render-dir",
-        "/sandbox/outputs/preview",
+        "/usr/bin/node",
+        "-e",
+        "const PptxGenJS = require('pptxgenjs'); const sharp = require('sharp'); "
+        "console.log(JSON.stringify({pptxgen: typeof PptxGenJS, sharp: typeof sharp}));",
+    ],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout.strip()
+node_info = json.loads(node_out)
+
+# 4. LibreOffice headless converts PPTX -> PDF cleanly
+subprocess.run(
+    [
+        "soffice",
+        "--headless",
+        "--norestore",
+        "-env:UserInstallation=file:///tmp/lo_qa",
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        "/sandbox/outputs",
+        str(pptx_path),
     ],
     check=True,
     capture_output=True,
     text=True,
 )
-print(proc.stdout)
+pdf_path = Path("/sandbox/outputs/smoke.pdf")
+assert pdf_path.is_file() and pdf_path.stat().st_size > 1000
+
+print(json.dumps({
+    "pptx_bytes": pptx_path.stat().st_size,
+    "pdf_bytes": pdf_path.stat().st_size,
+    "chromium_heading": heading,
+    "node": node_info,
+}))
 """
         res = await backend.exec_python(
             sb_name,
-            run_code,
+            smoke_code,
             workspace=cfg.workspace,
             python_bin=cfg.python_bin,
             timeout_seconds=180,
             max_output_bytes=cfg.max_output_bytes,
         )
         assert res.exit_code == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
-        qa = json.loads(res.stdout.strip())
-        assert qa["slides"] == 2
-        assert qa["is_flattened_image_deck"] is False
-        assert qa["pictures"] >= 2
-        assert qa["vector_shapes"] >= 3
-        assert qa["gradient_shapes"] >= 1
-        assert qa["native_charts"] >= 1
-        assert qa["native_tables"] >= 1
-        assert qa["text_shapes"] >= 10
-        assert len(qa["preview_pngs"]) == 2
+        report = json.loads(res.stdout.strip())
+        assert report["pptx_bytes"] > 1000
+        assert report["pdf_bytes"] > 1000
+        assert report["chromium_heading"] == "chromium-ok"
+        assert report["node"]["pptxgen"] == "function"
+        assert report["node"]["sharp"] == "function"
 
-        local_pptx = artifact_dir / "deck.pptx"
+        local_pdf = tmp_path / "smoke.pdf"
         await backend.download_file(
-            sb_name, "/sandbox/outputs/deck.pptx", local_pptx, workspace=cfg.workspace
+            sb_name, "/sandbox/outputs/smoke.pdf", local_pdf, workspace=cfg.workspace
         )
-        report = inspect_pptx_editability(local_pptx)
-        assert report.slides == 2
-        assert report.is_flattened_image_deck is False
-        assert report.pictures >= 2
-        assert report.vector_shapes >= 3
-        assert report.gradient_shapes >= 1
-        assert report.native_charts >= 1
-        assert report.native_tables >= 1
-        assert report.text_shapes >= 10
-
-        for idx, png_sandbox_path in enumerate(qa["preview_pngs"], start=1):
-            local_png = artifact_dir / f"slide-{idx}.png"
-            await backend.download_file(
-                sb_name, png_sandbox_path, local_png, workspace=cfg.workspace
-            )
-            raw = local_png.read_bytes()
-            assert raw.startswith(b"\x89PNG\r\n\x1a\n")
-            assert len(raw) > 2000
+        assert local_pdf.read_bytes().startswith(b"%PDF")
     finally:
         await mgr.cleanup(sb_name)

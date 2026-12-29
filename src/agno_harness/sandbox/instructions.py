@@ -79,15 +79,10 @@ def build_sandbox_instructions(config: SandboxConfig) -> str:
         lines.extend(
             [
                 "",
-                "### Native Editable PPTX & Visual QA SOP",
-                "- NEVER flatten entire slides into single screenshot backdrop images. Every box, gradient scrim, photo, chart, table, and text block must be an independent native editable OOXML object.",
-                "- Author a clean `1280x720` HTML/CSS deck with `section.slide` pages and semantic element markers: "
-                '`data-bg-img="1"` (standalone full-bleed background picture), `data-box` (native vector container supporting solid RGBA fills and CSS `linear-gradient(...)` scrims), '
-                "`img[data-img]` (independent cropped picture), `data-chart` (JSON chart spec for native PowerPoint charts), `data-table` (JSON table spec), and `data-text` (native textboxes).",
-                f"- Compile and render previews in one command: "
-                f"`{config.python_bin} /usr/local/share/agno-sandbox/pptx/extract_and_build.py <deck.html> {config.outputs_dir}/deck.pptx --render-dir {config.outputs_dir}/preview`.",
-                "- Inspect the QA JSON report (confirm `is_flattened_image_deck` is `false` and expected text/shape/picture/chart counts) and review the LibreOffice PNG previews for text overflow, overlap, or contrast issues; fix the HTML and re-render before finalizing.",
-                f"- Export `{config.outputs_dir}/deck.pptx` and key preview PNGs via `export_artifact`.",
+                "### Office & Document Runtime",
+                "- Preinstalled office tools: `python-pptx`, `markitdown`, `pdfplumber`, Playwright Chromium (`PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/pw-browsers`), LibreOffice Impress (`soffice --headless --norestore -env:UserInstallation=file:///tmp/lo_qa`), `pdftoppm`, and Node.js (`/usr/bin/node` with `NODE_PATH=/usr/local/lib/node_modules` providing `pptxgenjs` and `sharp`).",
+                "- When launching headless Chromium inside the sandbox, pass `--no-sandbox --no-zygote --single-process --disable-gpu --disable-dev-shm-usage`.",
+                f"- Write final presentations, PDFs, or preview PNGs under `{config.outputs_dir}/` and deliver them via `export_artifact`.",
             ]
         )
 

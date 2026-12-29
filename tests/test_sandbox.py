@@ -919,12 +919,12 @@ class TestInstructionsAndArtifacts:
         assert "scoped-egress" in egress_text
         assert "api.example.com:443" in egress_text
         assert "request_egress_domain" in egress_text
-        assert "extract_and_build.py" not in compute_text
+        assert "Office & Document Runtime" not in compute_text
 
         office_text = build_sandbox_instructions(SandboxConfig.office_preset())
-        assert "extract_and_build.py" in office_text
-        assert "data-chart" in office_text
-        assert "is_flattened_image_deck" in office_text
+        assert "Office & Document Runtime" in office_text
+        assert "NODE_PATH=/usr/local/lib/node_modules" in office_text
+        assert "/usr/local/share/pw-browsers" in office_text
 
     def test_dockerfile_three_tier_targets_and_workflow_matrix(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -949,7 +949,10 @@ class TestInstructionsAndArtifacts:
         assert "MPLBACKEND=Agg" in dockerfile
         assert "/opt/analytics-venv/PACKAGES.txt" in dockerfile
         assert "/usr/local/share/pw-browsers" in dockerfile
-        assert "/usr/local/share/agno-sandbox/pptx" in dockerfile
+        assert "NODE_PATH=/usr/local/lib/node_modules" in dockerfile
+        assert "pptxgenjs@^3.12.0" in dockerfile
+        assert "sharp@^0.33.5" in dockerfile
+        assert "/usr/local/share/agno-sandbox/pptx" not in dockerfile
         assert "libreoffice-impress" in dockerfile
         assert "poppler-utils" in dockerfile
         assert "ARG UV_DEFAULT_INDEX" in dockerfile
@@ -985,113 +988,3 @@ class TestInstructionsAndArtifacts:
             s for s in workflow["jobs"]["build-and-push"]["steps"] if s.get("id") == "meta"
         )
         assert "latest=false" in meta_step["with"]["flavor"]
-
-    def test_extract_and_build_crop_format_and_scale_cap(self, tmp_path: Path) -> None:
-        import importlib.util
-        import sys
-        import types
-
-        repo_root = Path(__file__).resolve().parents[1]
-        script_path = repo_root / "resources/templates/sandbox/pptx/extract_and_build.py"
-        spec = importlib.util.spec_from_file_location("extract_and_build_test", script_path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {spec.name: mod}):
-            spec.loader.exec_module(mod)
-
-        # Full-bleed 1280x720 backdrop is capped at 1920px on the longer side
-        assert mod._compute_crop_size(1280, 720) == (1920, 1080, 1.5)
-        # Smaller poster/card keeps crisp 2x resolution
-        assert mod._compute_crop_size(400, 600) == (800, 1200, 2.0)
-
-        saved_calls: list[tuple[Path, dict[str, Any]]] = []
-
-        class _FakeBand:
-            def __init__(self, alpha_min: int) -> None:
-                self._alpha_min = alpha_min
-
-            def getextrema(self) -> tuple[int, int]:
-                return (self._alpha_min, 255)
-
-        class _FakeImage:
-            def __init__(self, mode: str = "RGBA", alpha_min: int = 255) -> None:
-                self.mode = mode
-                self.alpha_min = alpha_min
-                self.width = 100
-                self.height = 100
-
-            def convert(self, mode: str) -> _FakeImage:
-                return _FakeImage(mode=mode, alpha_min=self.alpha_min)
-
-            def getchannel(self, name: str) -> _FakeBand:
-                return _FakeBand(self.alpha_min)
-
-            def putalpha(self, alpha: Any) -> None:
-                self.alpha_min = 0
-
-            def save(self, fp: Path, **kwargs: Any) -> None:
-                saved_calls.append((Path(fp), kwargs))
-                Path(fp).write_bytes(b"fake")
-
-        fake_pil = types.ModuleType("PIL")
-        fake_image_mod = types.SimpleNamespace(
-            Resampling=types.SimpleNamespace(LANCZOS=1),
-            new=lambda mode, size, color=0: _FakeImage(mode=mode, alpha_min=0),
-            composite=lambda a, b, mask: a,
-        )
-        fake_draw_mod = types.SimpleNamespace(
-            Draw=lambda img: types.SimpleNamespace(rounded_rectangle=lambda *a, **kw: None)
-        )
-        fake_ops_mod = types.SimpleNamespace(
-            fit=lambda img, size, method, centering=(0.5, 0.5): img,
-            contain=lambda img, size, method: img,
-        )
-        fake_pil.Image = fake_image_mod  # type: ignore[attr-defined]
-        fake_pil.ImageDraw = fake_draw_mod  # type: ignore[attr-defined]
-        fake_pil.ImageOps = fake_ops_mod  # type: ignore[attr-defined]
-
-        layout = {
-            "slides": [
-                {
-                    "elements": [
-                        {
-                            "kind": "bg_img",
-                            "src": "opaque.png",
-                            "w": 1280,
-                            "h": 720,
-                            "borderRadius": 0,
-                        },
-                        {
-                            "kind": "img",
-                            "src": "rounded.png",
-                            "w": 300,
-                            "h": 400,
-                            "borderRadius": 12,
-                        },
-                        {"kind": "img", "src": "alpha.png", "w": 200, "h": 200, "borderRadius": 0},
-                    ]
-                }
-            ]
-        }
-
-        def _fake_loader(src: str, _html_dir: Path) -> _FakeImage:
-            if src == "alpha.png":
-                return _FakeImage(mode="RGBA", alpha_min=0)
-            return _FakeImage(mode="RGBA", alpha_min=255)
-
-        with (
-            patch.dict(sys.modules, {"PIL": fake_pil}),
-            patch.object(mod, "_load_pil_image", side_effect=_fake_loader),
-        ):
-            mod._crop_images(layout, tmp_path, tmp_path)
-
-        elems = layout["slides"][0]["elements"]
-        # 1. Opaque non-rounded backdrop -> JPEG (quality=88, optimize=True)
-        assert elems[0]["croppedPath"].endswith(".jpg")
-        assert saved_calls[0][1] == {"format": "JPEG", "quality": 88, "optimize": True}
-        # 2. Rounded card -> PNG (optimize=True)
-        assert elems[1]["croppedPath"].endswith(".png")
-        assert saved_calls[1][1] == {"format": "PNG", "optimize": True}
-        # 3. Transparent alpha PNG -> PNG (optimize=True)
-        assert elems[2]["croppedPath"].endswith(".png")
-        assert saved_calls[2][1] == {"format": "PNG", "optimize": True}

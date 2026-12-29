@@ -114,7 +114,7 @@ All three official images are built from a single multi-target [`resources/templ
 |---|---|---|---|---|
 | `slim` | `ghcr.io/brikerman/agno-harness-sandbox:slim` | ~250 MB | `SandboxConfig.slim_preset()` | Python 3.12, `httpx`, `requests`, `beautifulsoup4`, `lxml`, `openpyxl`, `pydantic`, `pyyaml`, `orjson` |
 | `analytics` | `ghcr.io/brikerman/agno-harness-sandbox:latest` | ~1.5 GB | `SandboxConfig()` | `slim` + `duckdb`, `pyarrow`, `pandas`, `numpy`, `matplotlib`, `pillow`, `scipy`, `fonts-wqy-zenhei`, `MPLBACKEND=Agg` |
-| `office` | `ghcr.io/brikerman/agno-harness-sandbox:office` | ~4.2 GB | `SandboxConfig.office_preset()` | `analytics` + Node.js 22, `pptxgenjs`, `sharp`, `python-pptx`, Playwright Chromium (`/usr/local/share/pw-browsers`), LibreOffice Impress, `poppler-utils`, `fonts-noto-cjk`, `markitdown`, `pdfplumber` |
+| `office` | `ghcr.io/brikerman/agno-harness-sandbox:office` | ~4.2 GB | `SandboxConfig.office_preset()` | `analytics` + Node.js 22 (`NODE_PATH=/usr/local/lib/node_modules` with `pptxgenjs`, `sharp`), `python-pptx`, Playwright Chromium (`/usr/local/share/pw-browsers`), LibreOffice Impress, `poppler-utils`, `fonts-noto-cjk`, `markitdown`, `pdfplumber` |
 
 ```python
 from agno_harness import SandboxConfig
@@ -143,23 +143,7 @@ Point `SandboxConfig(image="your-registry/analytics-sandbox:1.0")` at your custo
 
 ---
 
-## 4. Native-Editable PPTX Engine & Visual QA (`:office`)
-
-The `:office` image ships a 100% per-element native-editable PPTX pipeline at `/usr/local/share/agno-sandbox/pptx/` that never flattens slides into static screenshots:
-
-1. **HTML/CSS Authoring (`1280x720`)**: The agent writes `section.slide` pages using semantic attributes: `data-bg-img="1"` (standalone background picture), `data-box` (native vector container supporting RGBA fills and CSS `linear-gradient(...)` scrims), `img[data-img]` (independent cropped picture), `data-chart` (JSON spec for native PowerPoint charts), `data-table` (native table), and `data-text` (native textboxes).
-2. **Playwright DOM Extraction + PptxGenJS + Native OOXML Gradients**:
-   ```bash
-   /opt/analytics-venv/bin/python /usr/local/share/agno-sandbox/pptx/extract_and_build.py \
-     /sandbox/data/deck.html /sandbox/outputs/deck.pptx \
-     --render-dir /sandbox/outputs/preview
-   ```
-   Playwright Chromium extracts exact paint-order bounding boxes, Pillow crops each image independently, Node.js `compile_pptx.mjs` (`PptxGenJS`) builds native textboxes (`wrap: true` with CJK right-edge buffers), shapes, pictures, charts, and tables, and an OOXML pass upgrades CSS `linear-gradient(...)` boxes to true DrawingML `<a:gradFill>` with `<a:alpha>` stops.
-3. **LibreOffice Visual QA & Programmatic Inspection**: With `--render-dir`, LibreOffice Impress + `pdftoppm` renders per-slide PNG previews and prints an editability JSON summary. On the host, `inspect_pptx_editability(path)` verifies textboxes, vector shapes, gradients, pictures, native charts, and flags flattened image decks (`is_flattened_image_deck`).
-
----
-
-## 5. Zero-Plaintext Credential Providers & Dynamic Egress (HITL)
+## 4. Zero-Plaintext Credential Providers & Dynamic Egress (HITL)
 
 ### Zero-plaintext credential injection
 
