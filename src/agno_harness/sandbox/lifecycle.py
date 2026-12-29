@@ -32,7 +32,12 @@ class SandboxSessionManager:
         self._clock = clock
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_active: dict[str, float] = {}
+        self._generations: dict[str, int] = {}
         self._reaper_task: asyncio.Task[None] | None = None
+
+    def generation(self, name: str) -> int:
+        """Return the creation generation counter for ``name`` (bumps on create/delete)."""
+        return self._generations.get(name, 0)
 
     def _resolve_identity(
         self,
@@ -82,6 +87,7 @@ class SandboxSessionManager:
             state = await self.backend.get_state(name, workspace=self.config.workspace)
             if state == "missing":
                 await self.backend.create_sandbox(name, self.config)
+                self._generations[name] = self._generations.get(name, 0) + 1
             elif state == "stopped":
                 await self.backend.start_sandbox(name, workspace=self.config.workspace)
             elif state == "running":
@@ -184,6 +190,7 @@ class SandboxSessionManager:
         async with lock:
             await self.backend.delete_sandbox(session_key, workspace=self.config.workspace)
             self._last_active.pop(session_key, None)
+            self._generations[session_key] = self._generations.get(session_key, 0) + 1
         self._locks.pop(session_key, None)
 
     async def cleanup_all(self) -> list[str]:

@@ -7,14 +7,16 @@ import contextlib
 import inspect
 import json
 import os
+import posixpath
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .config import SandboxConfig
+from .config import EndpointAccess, EndpointEnforcement, SandboxConfig, SandboxMode
 from .naming import validate_sandbox_subpath
 from .protocol import (
     ExecResult,
@@ -23,6 +25,10 @@ from .protocol import (
     SandboxFileInfo,
     SandboxState,
 )
+
+# OpenShell gRPC ExecSandbox rejects single command arguments > 32,768 bytes.
+# Scripts exceeding this threshold are transparently uploaded to /tmp and run via runpy.
+MAX_INLINE_CODE_BYTES = 24_576
 
 _PHASE_READY = 2
 _PHASE_STOPPED = 7
@@ -94,7 +100,7 @@ def render_policy_yaml(config: SandboxConfig) -> str:
         ]
     )
 
-    if config.mode == "scoped-egress" and config.allowed_endpoints:
+    if config.mode == SandboxMode.SCOPED_EGRESS and config.allowed_endpoints:
         lines.extend(
             [
                 "network_policies:",
@@ -109,8 +115,8 @@ def render_policy_yaml(config: SandboxConfig) -> str:
                     f"      - host: {json.dumps(rule.host)}",
                     f"        port: {rule.port}",
                     f"        protocol: {json.dumps(rule.protocol)}",
-                    f"        enforcement: {json.dumps(rule.enforcement)}",
-                    f"        access: {json.dumps(rule.access)}",
+                    f"        enforcement: {json.dumps(str(rule.enforcement))}",
+                    f"        access: {json.dumps(str(rule.access))}",
                 ]
             )
         if config.binaries:
@@ -333,7 +339,7 @@ class OpenShellBackend:
         spec.policy.landlock.compatibility = "best_effort"
         spec.policy.process.run_as_user = "sandbox"
         spec.policy.process.run_as_group = "sandbox"
-        if config.mode == "scoped-egress" and config.allowed_endpoints:
+        if config.mode == SandboxMode.SCOPED_EGRESS and config.allowed_endpoints:
             rule_entry = spec.policy.network_policies["scoped_egress"]
             rule_entry.name = "scoped_egress"
             for ep in config.allowed_endpoints:
@@ -341,8 +347,8 @@ class OpenShellBackend:
                 ep_msg.host = ep.host
                 ep_msg.port = ep.port
                 ep_msg.protocol = ep.protocol
-                ep_msg.enforcement = 1 if ep.enforcement == "enforce" else 2
-                ep_msg.access = 1 if ep.access == "read-only" else 3
+                ep_msg.enforcement = 1 if ep.enforcement == EndpointEnforcement.ENFORCE else 2
+                ep_msg.access = 1 if ep.access == EndpointAccess.READ_ONLY else 3
             for binary in config.binaries:
                 b_msg = rule_entry.binaries.add()
                 b_msg.path = binary
@@ -500,6 +506,36 @@ class OpenShellBackend:
         on_heartbeat: HeartbeatCallback | None = None,
         workdir: str = "/sandbox",
     ) -> ExecResult:
+        exec_code = code
+        if len(code.encode("utf-8")) > MAX_INLINE_CODE_BYTES:
+            remote_script = f"/tmp/_ah_exec_{uuid.uuid4().hex[:12]}.py"
+            fd, tmp_name = tempfile.mkstemp(prefix="ah-sandbox-exec-", suffix=".py")
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(code)
+                await self.upload_file(
+                    name,
+                    tmp_path,
+                    remote_script,
+                    workspace=workspace,
+                    allowed_root="/tmp",
+                )
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+            exec_code = (
+                "import os, runpy\n"
+                f"_p = {json.dumps(remote_script)}\n"
+                "try:\n"
+                "    runpy.run_path(_p, run_name='__main__')\n"
+                "finally:\n"
+                "    try:\n"
+                "        os.unlink(_p)\n"
+                "    except OSError:\n"
+                "        pass\n"
+            )
+
         client = self._get_client()
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -509,7 +545,7 @@ class OpenShellBackend:
             try:
                 stream = client.exec_stream(
                     name,
-                    [python_bin, "-c", code],
+                    [python_bin, "-c", exec_code],
                     workspace=workspace,
                     workdir=workdir,
                     timeout_seconds=timeout_seconds,
@@ -651,6 +687,36 @@ class OpenShellBackend:
             for item in parsed
         ]
 
+    async def ensure_directories(
+        self,
+        name: str,
+        directories: Sequence[str],
+        *,
+        workspace: str,
+        python_bin: str = "/usr/bin/python3",
+    ) -> None:
+        """Create multiple POSIX directories inside the sandbox in a single batched call."""
+        clean_dirs = sorted(
+            {validate_sandbox_subpath(d, d, allow_root=True) for d in directories if d and d != "/"}
+        )
+        if not clean_dirs:
+            return
+        script = (
+            f"import os\nfor d in {json.dumps(clean_dirs)}:\n    os.makedirs(d, exist_ok=True)\n"
+        )
+        res = await self.exec_python(
+            name,
+            script,
+            workspace=workspace,
+            python_bin=python_bin,
+            timeout_seconds=30,
+            max_output_bytes=4096,
+        )
+        if res.exit_code != 0:
+            raise RuntimeError(
+                f"Failed to create sandbox directories {clean_dirs!r} (exit {res.exit_code}): {res.stderr}"
+            )
+
     async def upload_file(
         self,
         name: str,
@@ -676,6 +742,19 @@ class OpenShellBackend:
             workspace,
         ]
         rc, out, err = await _run_cli(args, timeout_seconds=120.0)
+        if rc != 0:
+            parent_dir = posixpath.dirname(normalized_target)
+            if parent_dir and parent_dir != "/":
+                with contextlib.suppress(Exception):
+                    await self.exec_python(
+                        name,
+                        f"import os; os.makedirs({json.dumps(parent_dir)}, exist_ok=True)",
+                        workspace=workspace,
+                        python_bin="/usr/bin/python3",
+                        timeout_seconds=15,
+                        max_output_bytes=4096,
+                    )
+                    rc, out, err = await _run_cli(args, timeout_seconds=120.0)
         if rc != 0:
             raise RuntimeError(f"openshell sandbox upload failed (exit {rc}): {err or out}")
         return normalized_target
@@ -729,6 +808,7 @@ class OpenShellBackend:
 
 
 __all__ = [
+    "MAX_INLINE_CODE_BYTES",
     "OpenShellBackend",
     "detect_recovery_hint",
     "render_policy_yaml",

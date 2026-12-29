@@ -5,9 +5,48 @@ from __future__ import annotations
 import ipaddress
 import posixpath
 import re
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class SandboxMode(StrEnum):
+    """Network isolation mode for an OpenShell sandbox."""
+
+    COMPUTE_ONLY = "compute-only"
+    SCOPED_EGRESS = "scoped-egress"
+
+
+class DynamicEgressPolicy(StrEnum):
+    """Dynamic read-only egress approval policy for ``scoped-egress`` sandboxes."""
+
+    OFF = "off"
+    HITL = "hitl"
+    AUTO = "auto"
+
+
+class EndpointAccess(StrEnum):
+    """HTTP access level granted to an allowlisted network endpoint."""
+
+    READ_ONLY = "read-only"
+    FULL = "full"
+
+
+class EndpointEnforcement(StrEnum):
+    """Policy enforcement action for an allowlisted network endpoint."""
+
+    ENFORCE = "enforce"
+    AUDIT = "audit"
+
+
+class WorkspaceSyncMode(StrEnum):
+    """Opt-in host workspace auto-sync mode for ``OpenShellSandboxToolkit``."""
+
+    OFF = "off"
+    READ_ONLY = "read-only"
+    READ_WRITE = "read-write"
+
 
 DEFAULT_SLIM_IMAGE = "ghcr.io/brikerman/agno-harness-sandbox:slim"
 DEFAULT_ANALYTICS_IMAGE = "ghcr.io/brikerman/agno-harness-sandbox:latest"
@@ -139,8 +178,8 @@ class EndpointRule(BaseModel):
     host: str
     port: int = Field(default=443, ge=1, le=65535)
     protocol: str = "rest"
-    access: Literal["read-only", "full"] = "read-only"
-    enforcement: Literal["enforce", "audit"] = "enforce"
+    access: EndpointAccess = EndpointAccess.READ_ONLY
+    enforcement: EndpointEnforcement = EndpointEnforcement.ENFORCE
 
     @field_validator("host")
     @classmethod
@@ -166,7 +205,7 @@ class SandboxConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["compute-only", "scoped-egress"] = "compute-only"
+    mode: SandboxMode = SandboxMode.COMPUTE_ONLY
     image: str = DEFAULT_ANALYTICS_IMAGE
     python_bin: str = "/opt/analytics-venv/bin/python"
     workspace: str = "default"
@@ -192,7 +231,7 @@ class SandboxConfig(BaseModel):
     )
     providers: list[str] = Field(default_factory=list)
     allowed_endpoints: list[EndpointRule] = Field(default_factory=list)
-    allow_dynamic_egress: Literal["off", "hitl", "auto"] = "off"
+    allow_dynamic_egress: DynamicEgressPolicy = DynamicEgressPolicy.OFF
     idle_stop_seconds: int = Field(default=900, ge=0)
     heartbeat_interval_seconds: int = Field(default=12, ge=1)
     data_dir: str = "/sandbox/data"
@@ -225,13 +264,13 @@ class SandboxConfig(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_compute_only_fail_closed(self) -> SandboxConfig:
-        if self.mode == "compute-only":
+        if self.mode == SandboxMode.COMPUTE_ONLY:
             violations: list[str] = []
             if self.providers:
                 violations.append("providers must be empty")
             if self.allowed_endpoints:
                 violations.append("allowed_endpoints must be empty")
-            if self.allow_dynamic_egress != "off":
+            if self.allow_dynamic_egress != DynamicEgressPolicy.OFF:
                 violations.append("allow_dynamic_egress must be 'off'")
             if violations:
                 joined = "; ".join(violations)
@@ -289,6 +328,11 @@ __all__ = [
     "OFFICE_EXTRA_PACKAGES",
     "OFFICE_PREINSTALLED_PACKAGES",
     "SLIM_PREINSTALLED_PACKAGES",
+    "DynamicEgressPolicy",
+    "EndpointAccess",
+    "EndpointEnforcement",
     "EndpointRule",
     "SandboxConfig",
+    "SandboxMode",
+    "WorkspaceSyncMode",
 ]

@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
-from .config import SandboxConfig
+from typing import Literal
+
+from .config import DynamicEgressPolicy, SandboxConfig, SandboxMode, WorkspaceSyncMode
 
 
-def build_sandbox_instructions(config: SandboxConfig) -> str:
+def build_sandbox_instructions(
+    config: SandboxConfig,
+    *,
+    workspace_sync: WorkspaceSyncMode
+    | Literal["off", "read-only", "read-write"] = WorkspaceSyncMode.OFF,
+    workspace_sandbox_dir: str = "/sandbox/workspace",
+) -> str:
     """Render concise, actionable system instructions for the sandbox toolkit."""
+    sync_mode = WorkspaceSyncMode(workspace_sync)
     packages = ", ".join(config.preinstalled_packages)
     lines: list[str] = [
         "## Isolated Python Analytics Sandbox",
@@ -20,7 +29,7 @@ def build_sandbox_instructions(config: SandboxConfig) -> str:
         "",
     ]
 
-    if config.mode == "compute-only":
+    if config.mode == SandboxMode.COMPUTE_ONLY:
         lines.extend(
             [
                 "### Network Policy (`compute-only`)",
@@ -43,10 +52,10 @@ def build_sandbox_instructions(config: SandboxConfig) -> str:
                 f"- Attached credential providers: {providers} (credentials are injected by the gateway proxy; never print or hardcode secrets).",
             ]
         )
-        if config.allow_dynamic_egress != "off":
+        if config.allow_dynamic_egress != DynamicEgressPolicy.OFF:
             approval = (
                 "requires user confirmation before taking effect"
-                if config.allow_dynamic_egress == "hitl"
+                if config.allow_dynamic_egress == DynamicEgressPolicy.HITL
                 else "is validated automatically against public-domain SSRF rules"
             )
             lines.append(
@@ -54,6 +63,19 @@ def build_sandbox_instructions(config: SandboxConfig) -> str:
                 f"Call `request_egress_domain(host, reason)` if you need read-only HTTPS access to a public domain ({approval})."
             )
         lines.append("")
+
+    if sync_mode != WorkspaceSyncMode.OFF:
+        sync_lines = [
+            f"### Host Workspace Auto-Sync (`{sync_mode}`)",
+            f"- Host workspace files are incrementally synced into `{workspace_sandbox_dir}/` before every `run_python` call (secrets and VCS/cache directories are excluded). Newly synced paths are returned in `synced_workspace_files`.",
+            f"- Inspect synced files and schemas directly inside `run_python` (e.g. `Path('{workspace_sandbox_dir}').rglob('*')`, `head`/`ls`/`wc -l`, `duckdb`/`pandas` previews) in one round-trip.",
+        ]
+        if sync_mode == WorkspaceSyncMode.READ_WRITE:
+            sync_lines.append(
+                f"- Files written under `{config.outputs_dir}/` are automatically synced back to the host workspace `outputs/` directory after `run_python`."
+            )
+        sync_lines.append("")
+        lines.extend(sync_lines)
 
     lines.extend(
         [
@@ -66,8 +88,8 @@ def build_sandbox_instructions(config: SandboxConfig) -> str:
             "(always parse timestamps defensively with `pd.to_datetime(..., errors='coerce')`, handle missing values explicitly, and guard divisions by zero). "
             "Note that DuckDB 2.x removed `Relation.fetchone()`; prefer `.fetchall()`, `.limit(1).fetchall()`, or `.df()`. "
             f"Write final charts, spreadsheets, or reports to `{config.outputs_dir}/`, then call `export_artifact` to deliver each artifact to the user.",
-            "3. **Follow-up Turns**: Always call `list_sandbox_files` first and reuse persisted datasets in "
-            f"`{config.data_dir}/` offline instead of re-fetching upstream data.",
+            "3. **Follow-up Turns**: Inspect existing files and schemas directly inside `run_python` in one round-trip "
+            f"(e.g. `Path('{config.data_dir}').rglob('*')`, `ls`/`head`/`wc -l`, `duckdb`/`pandas` previews) and reuse persisted datasets in `{config.data_dir}/` offline instead of re-fetching upstream data.",
         ]
     )
 

@@ -27,7 +27,9 @@ from agno_harness.sandbox import (
     OpenShellSandboxToolkit,
     SandboxBridgeModule,
     SandboxConfig,
+    SandboxMode,
     SandboxSessionManager,
+    WorkspaceSyncMode,
 )
 
 LIVE_ENABLED = os.environ.get("AGNO_HARNESS_OPENSHELL_LIVE") == "1"
@@ -436,12 +438,14 @@ print(total)
             assert exec_res["status"] == "success", exec_res
             assert exec_res["stdout"].strip() == "350"
 
-            listed = json.loads(await toolkit.list_sandbox_files("all"))
-            assert listed["status"] == "success"
-            assert any(f["path"] == "/sandbox/data/metrics.csv" for f in listed["files"]["data"])
-            assert any(
-                f["path"] == "/sandbox/outputs/report.json" for f in listed["files"]["outputs"]
+            data_files = await backend.list_files(
+                sb_name, cfg.data_dir, workspace=cfg.workspace, python_bin=cfg.python_bin
             )
+            out_files = await backend.list_files(
+                sb_name, cfg.outputs_dir, workspace=cfg.workspace, python_bin=cfg.python_bin
+            )
+            assert any(f.path == "/sandbox/data/metrics.csv" for f in data_files)
+            assert any(f.path == "/sandbox/outputs/report.json" for f in out_files)
 
             exported = json.loads(await toolkit.export_artifact("/sandbox/outputs/report.json"))
             assert exported["status"] == "success", exported
@@ -600,5 +604,77 @@ print(json.dumps({
             sb_name, "/sandbox/outputs/smoke.pdf", local_pdf, workspace=cfg.workspace
         )
         assert local_pdf.read_bytes().startswith(b"%PDF")
+    finally:
+        await mgr.cleanup(sb_name)
+
+
+async def test_live_10_workspace_incremental_sync_and_large_script(tmp_path: Path) -> None:
+    """Scenario 10: Nested host workspace incremental sync (IN+OUT) and >35 KiB auto-staged script."""
+    backend = OpenShellBackend()
+    cfg = SandboxConfig(
+        mode=SandboxMode.COMPUTE_ONLY,
+        image=_base_image(),
+        namespace="live",
+    )
+    mgr = SandboxSessionManager(cfg, backend)
+    ws_dir = tmp_path / "host_ws"
+    (ws_dir / "reports" / "2026").mkdir(parents=True)
+    (ws_dir / "initial.txt").write_text("alpha", encoding="utf-8")
+    (ws_dir / "reports" / "2026" / "q4.csv").write_text("metric,val\nrev,99\n", encoding="utf-8")
+    (ws_dir / ".env").write_text("DO_NOT_UPLOAD=1", encoding="utf-8")
+
+    toolkit = OpenShellSandboxToolkit(
+        mgr,
+        host_workspace_dir=ws_dir,
+        workspace_sync=WorkspaceSyncMode.READ_WRITE,
+    )
+    tid = _unique_thread("wssync")
+    scope = make_run_scope(thread_id=tid, run_id="live-run-10", user_id="live-u")
+    sb_name = mgr.sandbox_name(user_id="live-u", thread_id=tid)
+
+    try:
+        with bind_scope(scope):
+            # Step 1: Verify initial + nested files synced and .env excluded
+            r1 = json.loads(
+                await toolkit.run_python(
+                    "import os; from pathlib import Path; "
+                    "print(Path('/sandbox/workspace/initial.txt').read_text().strip(), "
+                    "Path('/sandbox/workspace/reports/2026/q4.csv').read_text().splitlines()[-1], "
+                    "os.path.exists('/sandbox/workspace/.env'))",
+                    purpose="Check initial nested workspace sync and secret exclusion",
+                )
+            )
+            assert r1["status"] == "success", r1
+            assert r1["stdout"].strip() == "alpha rev,99 False"
+            assert "/sandbox/workspace/reports/2026/q4.csv" in r1["synced_workspace_files"]
+
+            # Step 2: Add a mid-session file on host and execute a >35 KiB Python script
+            (ws_dir / "mid_session.txt").write_text("beta-42", encoding="utf-8")
+            padding = "# " + ("P" * 36_000) + "\n"
+            large_script = (
+                padding
+                + "from pathlib import Path\n"
+                + "val = Path('/sandbox/workspace/mid_session.txt').read_text().strip()\n"
+                + "out = Path('/sandbox/outputs/charts/summary.txt')\n"
+                + "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                + "out.write_text(f'synced:{val}')\n"
+                + "print('large-ok', val)\n"
+            )
+            assert len(large_script.encode("utf-8")) > 35_000
+
+            r2 = json.loads(
+                await toolkit.run_python(
+                    large_script,
+                    purpose="Read mid-session host file from >35 KiB script and write nested output",
+                )
+            )
+            assert r2["status"] == "success", r2
+            assert r2["stdout"].strip() == "large-ok beta-42"
+            assert r2["synced_workspace_files"] == ["/sandbox/workspace/mid_session.txt"]
+
+            # Step 3: Verify READ_WRITE sync-OUT populated nested {ws_dir}/outputs/charts/summary.txt
+            synced_out = ws_dir / "outputs" / "charts" / "summary.txt"
+            assert synced_out.is_file()
+            assert synced_out.read_text(encoding="utf-8") == "synced:beta-42"
     finally:
         await mgr.cleanup(sb_name)

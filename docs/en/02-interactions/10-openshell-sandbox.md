@@ -26,11 +26,12 @@ from agno_harness import (
     OpenShellSandboxToolkit,
     SandboxBridgeModule,
     SandboxConfig,
+    SandboxMode,
     SandboxSessionManager,
 )
 
 config = SandboxConfig(
-    mode="compute-only",
+    mode=SandboxMode.COMPUTE_ONLY,
     cpu="2",
     memory="2Gi",
     idle_stop_seconds=900,
@@ -53,24 +54,57 @@ runtime = AgentRuntime(agent=agent, modules=[SandboxBridgeModule()])
 await sandbox_toolkit.stage_file("uploads/sales_q1.csv", user_id="u1", thread_id="t1")
 ```
 
-In `compute-only` mode, `SandboxConfig` rejects non-empty `providers`, non-empty `allowed_endpoints`, or `allow_dynamic_egress != "off"` at construction time.
+All mode/policy fields use Python 3.11+ `StrEnum`s (`SandboxMode`, `DynamicEgressPolicy`, `EndpointAccess`, `EndpointEnforcement`, `WorkspaceSyncMode`) and remain 100% compatible with plain string inputs and JSON serialization.
+
+In `compute-only` mode, `SandboxConfig` rejects non-empty `providers`, non-empty `allowed_endpoints`, or `allow_dynamic_egress != DynamicEgressPolicy.OFF` at construction time.
 
 ### `scoped-egress`
 
 Allow controlled outbound HTTPS access only to explicit endpoints (and optional credential providers), with optional human-approved dynamic read-only domains:
 
 ```python
-from agno_harness import EndpointRule, SandboxConfig
+from agno_harness import (
+    DynamicEgressPolicy,
+    EndpointAccess,
+    EndpointRule,
+    SandboxConfig,
+    SandboxMode,
+)
 
 config = SandboxConfig(
-    mode="scoped-egress",
+    mode=SandboxMode.SCOPED_EGRESS,
     providers=["analytics-api"],
     allowed_endpoints=[
-        EndpointRule(host="api.example.com", port=443, protocol="rest", access="read-only"),
+        EndpointRule(
+            host="api.example.com",
+            port=443,
+            protocol="rest",
+            access=EndpointAccess.READ_ONLY,
+        ),
     ],
-    allow_dynamic_egress="hitl",  # "off" | "hitl" | "auto"
+    allow_dynamic_egress=DynamicEgressPolicy.HITL,  # OFF | HITL | AUTO
 )
 ```
+
+### Host Workspace Incremental Auto-Sync & Large Scripts
+
+When pairing `OpenShellSandboxToolkit` with `WorkspaceToolkit` or other host-side Agno tools, opt in to incremental workspace syncing via `host_workspace_dir` and `workspace_sync`:
+
+```python
+from agno_harness import OpenShellSandboxToolkit, WorkspaceSyncMode
+
+sandbox_toolkit = OpenShellSandboxToolkit(
+    sessions,
+    host_workspace_dir="workspaces/{user_id}/{thread_id}",
+    workspace_sync=WorkspaceSyncMode.READ_WRITE,  # OFF | READ_ONLY | READ_WRITE
+)
+```
+
+- **Fail-closed**: Enabling `workspace_sync` without `host_workspace_dir` raises `ValueError`.
+- **Minimal LLM tool surface**: `OpenShellSandboxToolkit` registers strictly `run_python` and `export_artifact` (plus conditional `request_egress_domain` only when `SCOPED_EGRESS` and dynamic egress are enabled). Agents inspect `/sandbox/workspace`, `/sandbox/data`, and `/sandbox/outputs` directly inside `run_python` (via `Path.rglob`, `ls`/`head`/`wc -l`, or `duckdb`/`pandas` previews) in one round-trip, while `WorkspaceToolkit` handles host workspace reads.
+- **Incremental Sync-IN (`READ_ONLY` & `READ_WRITE`)**: Before `run_python`, only new or changed files under `host_workspace_dir` (including nested subdirectories) are uploaded to `/sandbox/workspace/`, and newly synced paths (up to 20) are returned in `run_python`'s `synced_workspace_files` field. Secret files (`.env`, `*.pem`, `*.key`, `credentials.json`, etc., while allowing `.env.example`/`.env.sample`), VCS/cache folders (`.git`, `.venv`, `node_modules`, `__pycache__`), symlinks escaping the root, and files exceeding `workspace_max_file_bytes` / `workspace_max_total_bytes` are automatically excluded. If a sandbox is recreated, its sync snapshot resets automatically.
+- **Incremental Sync-OUT (`READ_WRITE` only)**: After `run_python`, new or modified files written under `/sandbox/outputs/` (including nested subdirectories) are downloaded to `{host_workspace_dir}/outputs/` (and `outputs/` is skipped during Sync-IN to prevent feedback loops).
+- **Large Python scripts (> 24 KiB)**: `OpenShellBackend.exec_python` transparently uploads scripts exceeding 24 KiB to a temporary file under `/tmp` and runs them via `runpy.run_path` (cleaning up afterwards), avoiding OpenShell gRPC's 32 KiB command-argument limit with zero overhead for smaller scripts.
 
 - Start `sessions.start_reaper(interval_seconds=60.0)` during app startup and `await sessions.stop_reaper()` on shutdown to automatically stop idle sandboxes while keeping `/sandbox/data` and `/sandbox/outputs` intact across wake-ups.
 - Register `SandboxBridgeModule()` on `AgentRuntime` so long-running executions stream `sandbox.exec.started`, `sandbox.exec.heartbeat`, `sandbox.exec.finished`, `sandbox.artifact.exported`, and `sandbox.egress.updated` custom events over AG-UI.

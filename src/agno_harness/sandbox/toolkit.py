@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import posixpath
 import uuid
 from collections.abc import Callable
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,6 +17,7 @@ from agno.tools.toolkit import Toolkit
 from ..runtime.modules.streamui import resolve_artifact_dir
 from ..runtime.scope import RunScope, current_scope
 from ..runtime.sidechannel import current_channel
+from .config import DynamicEgressPolicy, SandboxMode, WorkspaceSyncMode
 from .egress import EgressGuard
 from .instructions import build_sandbox_instructions
 from .lifecycle import SandboxSessionManager
@@ -28,19 +31,56 @@ from .module import (
 )
 from .naming import validate_sandbox_subpath
 
+logger = logging.getLogger(__name__)
+
+_SYNC_EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".venv",
+        "node_modules",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+_SYNC_ALLOWED_ENV_NAMES: frozenset[str] = frozenset({".env.example", ".env.sample"})
+_SYNC_SECRET_EXACT_NAMES: frozenset[str] = frozenset(
+    {".npmrc", ".pypirc", ".netrc", "credentials.json"}
+)
+_SYNC_SECRET_GLOBS: tuple[str, ...] = (
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa*",
+    "id_ed25519*",
+)
+
+
+def _is_excluded_workspace_file(filename: str) -> bool:
+    """Return True when ``filename`` looks like a secret or credential file."""
+    lower = filename.lower()
+    if lower in _SYNC_ALLOWED_ENV_NAMES:
+        return False
+    if lower == ".env" or lower.startswith(".env."):
+        return True
+    if lower in _SYNC_SECRET_EXACT_NAMES:
+        return True
+    return any(fnmatch(lower, pattern) for pattern in _SYNC_SECRET_GLOBS)
+
 
 class OpenShellSandboxToolkit(Toolkit):
     """Agno Toolkit for isolated Python analytics inside an OpenShell sandbox.
 
-    Always registers:
+    Registers strictly:
     - ``run_python(code, purpose, timeout_seconds=None)``
-    - ``list_sandbox_files(subdir="all")``
     - ``export_artifact(sandbox_path, filename=None)``
-
-    Conditionally registers ``request_egress_domain(host, reason)`` ONLY when
-    ``config.mode == "scoped-egress"`` and ``config.allow_dynamic_egress != "off"``.
-    When ``allow_dynamic_egress == "hitl"``, ``request_egress_domain`` is marked
-    for Agno human-in-the-loop confirmation via ``requires_confirmation_tools``.
+    - ``request_egress_domain(host, reason)`` — ONLY when
+      ``config.mode == SandboxMode.SCOPED_EGRESS`` and
+      ``config.allow_dynamic_egress != DynamicEgressPolicy.OFF`` (marked for
+      Agno HITL confirmation via ``requires_confirmation_tools`` when
+      ``allow_dynamic_egress == DynamicEgressPolicy.HITL``).
     """
 
     def __init__(
@@ -49,6 +89,13 @@ class OpenShellSandboxToolkit(Toolkit):
         *,
         egress_guard: EgressGuard | None = None,
         artifact_root_dir: str | os.PathLike[str] | Callable[[RunScope], Path | str] | None = None,
+        host_workspace_dir: str | os.PathLike[str] | Callable[[RunScope], Path | str] | None = None,
+        workspace_sync: WorkspaceSyncMode | Literal["off", "read-only", "read-write"] = (
+            WorkspaceSyncMode.OFF
+        ),
+        workspace_sandbox_dir: str = "/sandbox/workspace",
+        workspace_max_file_bytes: int = 50 * 1024 * 1024,
+        workspace_max_total_bytes: int = 200 * 1024 * 1024,
         name: str = "openshell_sandbox",
         instructions: str | None = None,
         add_instructions: bool = True,
@@ -59,18 +106,44 @@ class OpenShellSandboxToolkit(Toolkit):
         self.egress_guard = egress_guard or EgressGuard()
         self.artifact_root_dir = artifact_root_dir
 
+        self.workspace_sync = WorkspaceSyncMode(workspace_sync)
+        self.host_workspace_dir = host_workspace_dir
+        self.workspace_sandbox_dir = validate_sandbox_subpath(workspace_sandbox_dir, "/sandbox")
+        if workspace_max_file_bytes < 1:
+            raise ValueError("workspace_max_file_bytes must be >= 1.")
+        if workspace_max_total_bytes < 1:
+            raise ValueError("workspace_max_total_bytes must be >= 1.")
+        self.workspace_max_file_bytes = workspace_max_file_bytes
+        self.workspace_max_total_bytes = workspace_max_total_bytes
+
+        if self.workspace_sync != WorkspaceSyncMode.OFF and self.host_workspace_dir is None:
+            raise ValueError(
+                "host_workspace_dir must be provided when workspace_sync is enabled "
+                f"(workspace_sync={self.workspace_sync.value!r})."
+            )
+
+        self._sync_generations: dict[str, int] = {}
+        self._sync_in_snapshots: dict[str, dict[str, tuple[int, int]]] = {}
+        self._sync_out_snapshots: dict[str, dict[str, tuple[int, str | None]]] = {}
+        self._created_sync_dirs: dict[str, set[str]] = {}
+
         dynamic_egress_enabled = (
-            self.config.mode == "scoped-egress" and self.config.allow_dynamic_egress != "off"
+            self.config.mode == SandboxMode.SCOPED_EGRESS
+            and self.config.allow_dynamic_egress != DynamicEgressPolicy.OFF
         )
         confirmation_tools = list(toolkit_kwargs.pop("requires_confirmation_tools", None) or [])
         if (
             dynamic_egress_enabled
-            and self.config.allow_dynamic_egress == "hitl"
+            and self.config.allow_dynamic_egress == DynamicEgressPolicy.HITL
             and "request_egress_domain" not in confirmation_tools
         ):
             confirmation_tools.append("request_egress_domain")
 
-        instruction_text = instructions or build_sandbox_instructions(self.config)
+        instruction_text = instructions or build_sandbox_instructions(
+            self.config,
+            workspace_sync=self.workspace_sync,
+            workspace_sandbox_dir=self.workspace_sandbox_dir,
+        )
         super().__init__(
             name=name,
             instructions=instruction_text,
@@ -81,7 +154,6 @@ class OpenShellSandboxToolkit(Toolkit):
         )
 
         self.register(self.run_python, name="run_python")
-        self.register(self.list_sandbox_files, name="list_sandbox_files")
         self.register(self.export_artifact, name="export_artifact")
         if dynamic_egress_enabled:
             self.register(self.request_egress_domain, name="request_egress_domain")
@@ -101,6 +173,188 @@ class OpenShellSandboxToolkit(Toolkit):
             thread_part = scope.thread_id if scope is not None else "default"
             root = Path("data/artifacts") / thread_part
         return resolve_artifact_dir(root, scope)
+
+    def _resolve_host_workspace_dir(self) -> Path | None:
+        if self.host_workspace_dir is None:
+            return None
+        return resolve_artifact_dir(self.host_workspace_dir, current_scope())
+
+    def _ensure_sync_generation(self, sandbox_name: str) -> None:
+        gen = self.session_manager.generation(sandbox_name)
+        if self._sync_generations.get(sandbox_name) != gen:
+            self._sync_generations[sandbox_name] = gen
+            self._sync_in_snapshots[sandbox_name] = {}
+            self._sync_out_snapshots[sandbox_name] = {}
+            self._created_sync_dirs[sandbox_name] = set()
+
+    async def _sync_workspace_in(self, sandbox_name: str) -> list[str]:
+        """Incrementally upload new or changed host workspace files into ``workspace_sandbox_dir``."""
+        if self.workspace_sync == WorkspaceSyncMode.OFF:
+            return []
+
+        host_dir = self._resolve_host_workspace_dir()
+        if host_dir is None or not host_dir.exists() or not host_dir.is_dir():
+            return []
+
+        self._ensure_sync_generation(sandbox_name)
+        snapshot = self._sync_in_snapshots.setdefault(sandbox_name, {})
+        created_dirs = self._created_sync_dirs.setdefault(sandbox_name, set())
+        pending: list[tuple[str, Path, str, tuple[int, int]]] = []
+        cumulative_bytes = 0
+        resolved_root = host_dir.resolve()
+
+        for current_root, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+            root_path = Path(current_root)
+            rel_root = root_path.relative_to(resolved_root).as_posix()
+            is_top_level = rel_root == "."
+
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if dname in _SYNC_EXCLUDED_DIRS:
+                    continue
+                if (
+                    is_top_level
+                    and self.workspace_sync == WorkspaceSyncMode.READ_WRITE
+                    and dname == "outputs"
+                ):
+                    continue
+                candidate_dir = root_path / dname
+                if candidate_dir.is_symlink():
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                if _is_excluded_workspace_file(fname):
+                    continue
+                child = root_path / fname
+                try:
+                    resolved_file = child.resolve(strict=True)
+                except OSError:
+                    continue
+                if not resolved_file.is_relative_to(resolved_root) or not resolved_file.is_file():
+                    continue
+
+                rel_posix = child.relative_to(resolved_root).as_posix()
+                try:
+                    st = resolved_file.stat()
+                except OSError:
+                    continue
+                size = int(st.st_size)
+                mtime_ns = int(st.st_mtime_ns)
+
+                if size > self.workspace_max_file_bytes:
+                    logger.warning(
+                        "Skipping host workspace file %r (%d bytes exceeds %d byte per-file limit).",
+                        rel_posix,
+                        size,
+                        self.workspace_max_file_bytes,
+                    )
+                    continue
+                if cumulative_bytes + size > self.workspace_max_total_bytes:
+                    logger.warning(
+                        "Skipping host workspace file %r (cumulative size exceeds %d byte total limit).",
+                        rel_posix,
+                        self.workspace_max_total_bytes,
+                    )
+                    continue
+                cumulative_bytes += size
+
+                if snapshot.get(rel_posix) == (size, mtime_ns):
+                    continue
+
+                target_sandbox_path = validate_sandbox_subpath(
+                    rel_posix, self.workspace_sandbox_dir
+                )
+                pending.append((rel_posix, resolved_file, target_sandbox_path, (size, mtime_ns)))
+
+        if not pending:
+            return []
+
+        needed_dirs = sorted(
+            {posixpath.dirname(target) for _rel, _src, target, _sig in pending} - created_dirs
+        )
+        ensure_dirs_fn = getattr(self.session_manager.backend, "ensure_directories", None)
+        if needed_dirs and callable(ensure_dirs_fn):
+            await ensure_dirs_fn(
+                sandbox_name,
+                needed_dirs,
+                workspace=self.config.workspace,
+                python_bin=self.config.python_bin,
+            )
+            created_dirs.update(needed_dirs)
+
+        uploaded: list[str] = []
+        for rel_posix, resolved_file, target_sandbox_path, sig in pending:
+            await self.session_manager.backend.upload_file(
+                sandbox_name,
+                resolved_file,
+                target_sandbox_path,
+                workspace=self.config.workspace,
+                allowed_root=self.workspace_sandbox_dir,
+            )
+            snapshot[rel_posix] = sig
+            uploaded.append(target_sandbox_path)
+
+        return uploaded
+
+    async def _sync_workspace_out(self, sandbox_name: str) -> list[Path]:
+        """Download new or modified sandbox outputs into ``{host_workspace_dir}/outputs/``."""
+        if self.workspace_sync != WorkspaceSyncMode.READ_WRITE:
+            return []
+
+        host_dir = self._resolve_host_workspace_dir()
+        if host_dir is None:
+            return []
+
+        self._ensure_sync_generation(sandbox_name)
+        out_snapshot = self._sync_out_snapshots.setdefault(sandbox_name, {})
+        entries = await self.session_manager.backend.list_files(
+            sandbox_name,
+            self.config.outputs_dir,
+            workspace=self.config.workspace,
+            python_bin=self.config.python_bin,
+        )
+
+        host_outputs_dir = (host_dir.resolve() / "outputs").resolve()
+        downloaded: list[Path] = []
+        for entry in entries:
+            try:
+                normalized = validate_sandbox_subpath(entry.path, self.config.outputs_dir)
+            except ValueError:
+                continue
+
+            rel = posixpath.relpath(normalized, self.config.outputs_dir)
+            if (
+                not rel
+                or rel == "."
+                or rel.startswith("/")
+                or "\\" in rel
+                or "\x00" in rel
+                or ".." in rel.split("/")
+            ):
+                continue
+
+            sig = (entry.size_bytes, entry.modified_at)
+            if out_snapshot.get(rel) == sig:
+                continue
+
+            local_target = (host_outputs_dir / rel).resolve()
+            if not local_target.is_relative_to(host_outputs_dir):
+                continue
+
+            local_target.parent.mkdir(parents=True, exist_ok=True)
+            saved = await self.session_manager.backend.download_file(
+                sandbox_name,
+                normalized,
+                local_target,
+                workspace=self.config.workspace,
+                allowed_root=self.config.outputs_dir,
+            )
+            out_snapshot[rel] = sig
+            downloaded.append(saved)
+
+        return downloaded
 
     async def stage_file(
         self,
@@ -137,6 +391,10 @@ class OpenShellSandboxToolkit(Toolkit):
             else self.config.exec_timeout_seconds
         )
         sandbox_name = await self.session_manager.ensure_ready()
+        synced_in: list[str] = []
+        if self.workspace_sync != WorkspaceSyncMode.OFF:
+            synced_in = await self._sync_workspace_in(sandbox_name)
+
         exec_id = f"exec-{uuid.uuid4().hex[:12]}"
 
         await self._emit(
@@ -172,6 +430,8 @@ class OpenShellSandboxToolkit(Toolkit):
                 heartbeat_interval_seconds=self.config.heartbeat_interval_seconds,
                 on_heartbeat=_on_heartbeat,
             )
+            if self.workspace_sync == WorkspaceSyncMode.READ_WRITE:
+                await self._sync_workspace_out(sandbox_name)
             self.session_manager.touch(sandbox_name)
         except Exception as exc:
             await self._emit(
@@ -219,50 +479,11 @@ class OpenShellSandboxToolkit(Toolkit):
         }
         if result.recovery_hint:
             payload["recovery_hint"] = result.recovery_hint
+        if synced_in:
+            payload["synced_workspace_files"] = synced_in[:20]
+            if len(synced_in) > 20:
+                payload["synced_workspace_files_total"] = len(synced_in)
         return json.dumps(payload, ensure_ascii=False, indent=2)
-
-    async def list_sandbox_files(
-        self,
-        subdir: Literal["data", "outputs", "all"] = "all",
-    ) -> str:
-        """List persisted files in ``/sandbox/data`` and/or ``/sandbox/outputs``.
-
-        Args:
-            subdir: Which directory to list: ``"data"``, ``"outputs"``, or ``"all"``.
-        """
-        sandbox_name = await self.session_manager.ensure_ready()
-        targets: list[tuple[str, str]] = []
-        if subdir in ("data", "all"):
-            targets.append(("data", self.config.data_dir))
-        if subdir in ("outputs", "all"):
-            targets.append(("outputs", self.config.outputs_dir))
-
-        files_out: dict[str, list[dict[str, Any]]] = {}
-        for label, directory in targets:
-            entries = await self.session_manager.backend.list_files(
-                sandbox_name,
-                directory,
-                workspace=self.config.workspace,
-                python_bin=self.config.python_bin,
-            )
-            files_out[label] = [
-                {
-                    "path": item.path,
-                    "size_bytes": item.size_bytes,
-                    "modified_at": item.modified_at,
-                }
-                for item in entries
-            ]
-        self.session_manager.touch(sandbox_name)
-        return json.dumps(
-            {
-                "status": "success",
-                "sandbox": sandbox_name,
-                "files": files_out,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
 
     async def export_artifact(
         self,
@@ -358,7 +579,10 @@ class OpenShellSandboxToolkit(Toolkit):
             host: Bare public hostname (e.g. ``api.github.com``). No IP addresses, wildcards, or internal hosts.
             reason: Concise explanation of why read-only access to this domain is needed.
         """
-        if self.config.mode != "scoped-egress" or self.config.allow_dynamic_egress == "off":
+        if (
+            self.config.mode != SandboxMode.SCOPED_EGRESS
+            or self.config.allow_dynamic_egress == DynamicEgressPolicy.OFF
+        ):
             return json.dumps(
                 {
                     "status": "error",

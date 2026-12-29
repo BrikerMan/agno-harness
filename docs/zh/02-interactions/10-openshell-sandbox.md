@@ -26,11 +26,12 @@ from agno_harness import (
     OpenShellSandboxToolkit,
     SandboxBridgeModule,
     SandboxConfig,
+    SandboxMode,
     SandboxSessionManager,
 )
 
 config = SandboxConfig(
-    mode="compute-only",
+    mode=SandboxMode.COMPUTE_ONLY,
     cpu="2",
     memory="2Gi",
     idle_stop_seconds=900,
@@ -53,24 +54,57 @@ runtime = AgentRuntime(agent=agent, modules=[SandboxBridgeModule()])
 await sandbox_toolkit.stage_file("uploads/sales_q1.csv", user_id="u1", thread_id="t1")
 ```
 
-在 `compute-only` 模式下，`SandboxConfig` 会在构造阶段直接拒绝非空的 `providers`、`allowed_endpoints` 或非 `"off"` 的 `allow_dynamic_egress`。
+所有模式与策略字段均使用 Python 3.11+ `StrEnum`（`SandboxMode`、`DynamicEgressPolicy`、`EndpointAccess`、`EndpointEnforcement`、`WorkspaceSyncMode`），同时 100% 向下兼容纯字符串输入与 JSON 序列化。
+
+在 `compute-only` 模式下，`SandboxConfig` 会在构造阶段直接拒绝非空的 `providers`、`allowed_endpoints` 或非 `DynamicEgressPolicy.OFF` 的 `allow_dynamic_egress`。
 
 ### `scoped-egress`
 
 仅对显式声明的白名单端点（及可选凭证 Provider）放行受控 HTTPS 出站，并支持按需开启人工确认的动态只读外网域名：
 
 ```python
-from agno_harness import EndpointRule, SandboxConfig
+from agno_harness import (
+    DynamicEgressPolicy,
+    EndpointAccess,
+    EndpointRule,
+    SandboxConfig,
+    SandboxMode,
+)
 
 config = SandboxConfig(
-    mode="scoped-egress",
+    mode=SandboxMode.SCOPED_EGRESS,
     providers=["analytics-api"],
     allowed_endpoints=[
-        EndpointRule(host="api.example.com", port=443, protocol="rest", access="read-only"),
+        EndpointRule(
+            host="api.example.com",
+            port=443,
+            protocol="rest",
+            access=EndpointAccess.READ_ONLY,
+        ),
     ],
-    allow_dynamic_egress="hitl",  # "off" | "hitl" | "auto"
+    allow_dynamic_egress=DynamicEgressPolicy.HITL,  # OFF | HITL | AUTO
 )
 ```
+
+### 宿主工作区增量自动同步与大脚本文本透明上传
+
+当 `OpenShellSandboxToolkit` 与 `WorkspaceToolkit` 或其他宿主侧 Agno 工具配合使用时，可显式开启 `host_workspace_dir` + `workspace_sync` 增量同步：
+
+```python
+from agno_harness import OpenShellSandboxToolkit, WorkspaceSyncMode
+
+sandbox_toolkit = OpenShellSandboxToolkit(
+    sessions,
+    host_workspace_dir="workspaces/{user_id}/{thread_id}",
+    workspace_sync=WorkspaceSyncMode.READ_WRITE,  # OFF | READ_ONLY | READ_WRITE
+)
+```
+
+- **Fail-closed 校验**：开启 `workspace_sync` 但未提供 `host_workspace_dir` 时会直接抛出 `ValueError`。
+- **极简 LLM 工具面**：`OpenShellSandboxToolkit` 仅注册 `run_python` 与 `export_artifact`（以及仅在 `SCOPED_EGRESS` 且开启动态出站时注册的 `request_egress_domain`）。模型直接在 `run_python` 中通过 `Path.rglob`、`ls`/`head`/`wc -l` 或 `duckdb`/`pandas` 预览一次往返检查 `/sandbox/workspace`、`/sandbox/data` 与 `/sandbox/outputs`，宿主目录读取仍由 `WorkspaceToolkit` 负责。
+- **增量 Sync-IN（`READ_ONLY` / `READ_WRITE`）**：在每次 `run_python` 之前，仅将新增或变更的文件（含多级子目录）增量上传到 `/sandbox/workspace/`，并在 `run_python` 返回 JSON 中附上 `synced_workspace_files`（最多 20 条）；自动排除密钥文件（`.env`、`*.pem`、`*.key`、`credentials.json` 等，放行 `.env.example`/`.env.sample`）、版本控制/缓存目录（`.git`、`.venv`、`node_modules`、`__pycache__`）、指向目录外的软链接及超限大文件；沙箱重建时自动失效快照并重新全量同步。
+- **增量 Sync-OUT（仅 `READ_WRITE`）**：每次 `run_python` 结束后，自动将 `/sandbox/outputs/` 中新增或变更的文件（含多级子目录）同步回 `{host_workspace_dir}/outputs/`（且 Sync-IN 会跳过 `outputs/` 防止回环）。
+- **大脚本（> 24 KiB）透明执行**：`OpenShellBackend.exec_python` 检测到脚本大于 24 KiB 时，会自动上传到 `/tmp` 临时脚本并通过 `runpy.run_path` 执行并在 `finally` 清理，无感绕过 OpenShell gRPC 的 32 KiB 单参数限制，小脚本仍走直连 `-c` 零开销。
 
 - 在应用启动阶段调用 `sessions.start_reaper(interval_seconds=60.0)`、退出时 `await sessions.stop_reaper()`，可自动停止空闲沙箱并在后续对话唤醒时保留 `/sandbox/data` 与 `/sandbox/outputs`。
 - 在 `AgentRuntime` 上注册 `SandboxBridgeModule()` 后，长耗时执行会通过 AG-UI 实时推送 `sandbox.exec.started`、`sandbox.exec.heartbeat`、`sandbox.exec.finished`、`sandbox.artifact.exported` 与 `sandbox.egress.updated` 自定义事件。

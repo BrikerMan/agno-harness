@@ -70,7 +70,7 @@ COPY --from=slim-builder /opt/analytics-venv /opt/analytics-venv
 RUN if ! id -u sandbox >/dev/null 2>&1; then \
         groupadd --system sandbox && useradd --system --gid sandbox --create-home --home-dir /sandbox sandbox; \
     fi && \
-    mkdir -p /sandbox/data /sandbox/outputs && \
+    mkdir -p /sandbox/data /sandbox/outputs /sandbox/workspace && \
     chown -R sandbox:sandbox /sandbox && \
     chmod -R a+rX /opt/analytics-venv
 

@@ -32,10 +32,14 @@ from agno_harness.sandbox import (
     EVENT_SANDBOX_EXEC_FINISHED,
     EVENT_SANDBOX_EXEC_HEARTBEAT,
     EVENT_SANDBOX_EXEC_STARTED,
+    MAX_INLINE_CODE_BYTES,
     MAX_SANDBOX_NAME_LENGTH,
     OFFICE_EXTRA_PACKAGES,
     SLIM_PREINSTALLED_PACKAGES,
+    DynamicEgressPolicy,
     EgressGuard,
+    EndpointAccess,
+    EndpointEnforcement,
     EndpointRule,
     ExecResult,
     HeartbeatCallback,
@@ -45,9 +49,11 @@ from agno_harness.sandbox import (
     SandboxBridgeModule,
     SandboxConfig,
     SandboxFileInfo,
+    SandboxMode,
     SandboxProgressEvent,
     SandboxSessionManager,
     SandboxState,
+    WorkspaceSyncMode,
     build_sandbox_instructions,
     detect_recovery_hint,
     make_sandbox_name,
@@ -147,6 +153,16 @@ class FakeSandboxBackend:
             if p.startswith(prefix)
         ]
         return items
+
+    async def ensure_directories(
+        self,
+        name: str,
+        directories: Sequence[str],
+        *,
+        workspace: str,
+        python_bin: str = "/usr/bin/python3",
+    ) -> None:
+        self.calls.append(("ensure_directories", (name, list(directories), workspace)))
 
     async def upload_file(
         self,
@@ -290,6 +306,52 @@ class TestSandboxConfig:
             SandboxConfig.model_validate({"unknown_field": True})
         with pytest.raises(ValidationError):
             EndpointRule.model_validate({"host": "api.example.com", "extra_key": 1})
+
+    def test_strenum_types_and_string_backwards_compatibility(self) -> None:
+        import agno_harness
+
+        # Lazy top-level exports work
+        assert agno_harness.SandboxMode is SandboxMode
+        assert agno_harness.DynamicEgressPolicy is DynamicEgressPolicy
+        assert agno_harness.EndpointAccess is EndpointAccess
+        assert agno_harness.EndpointEnforcement is EndpointEnforcement
+        assert agno_harness.WorkspaceSyncMode is WorkspaceSyncMode
+
+        # Enum construction and plain-string equality + JSON serialization
+        cfg_enum = SandboxConfig(
+            mode=SandboxMode.SCOPED_EGRESS,
+            allow_dynamic_egress=DynamicEgressPolicy.HITL,
+            allowed_endpoints=[
+                EndpointRule(
+                    host="api.example.com",
+                    access=EndpointAccess.FULL,
+                    enforcement=EndpointEnforcement.AUDIT,
+                )
+            ],
+        )
+        cfg_str = SandboxConfig(
+            mode="scoped-egress",  # type: ignore[arg-type]
+            allow_dynamic_egress="hitl",  # type: ignore[arg-type]
+            allowed_endpoints=[
+                EndpointRule(
+                    host="api.example.com",
+                    access="full",  # type: ignore[arg-type]
+                    enforcement="audit",  # type: ignore[arg-type]
+                )
+            ],
+        )
+        assert cfg_enum == cfg_str
+        assert cfg_str.mode is SandboxMode.SCOPED_EGRESS
+        assert cfg_str.allow_dynamic_egress is DynamicEgressPolicy.HITL
+        assert cfg_str.allowed_endpoints[0].access is EndpointAccess.FULL
+        assert cfg_str.allowed_endpoints[0].enforcement is EndpointEnforcement.AUDIT
+        assert cfg_enum.mode == "scoped-egress"
+        dumped = json.loads(cfg_enum.model_dump_json())
+        assert dumped["mode"] == "scoped-egress"
+        assert dumped["allow_dynamic_egress"] == "hitl"
+        assert dumped["allowed_endpoints"][0]["access"] == "full"
+        assert dumped["allowed_endpoints"][0]["enforcement"] == "audit"
+        assert WorkspaceSyncMode("read-write") is WorkspaceSyncMode.READ_WRITE
 
 
 # ── 2. Naming & path traversal defense ───────────────────────────────────
@@ -521,12 +583,12 @@ class TestToolkitAndBridgeModule:
         mgr = SandboxSessionManager(SandboxConfig(), backend)
         toolkit = OpenShellSandboxToolkit(mgr)
 
-        # stage_file must not be registered as an LLM tool
+        # Strictly minimal LLM tool surface: only run_python and export_artifact
         assert "stage_file" not in toolkit.functions
         assert "stage_file" not in toolkit.async_functions
+        assert not hasattr(toolkit, "list_sandbox_files")
         assert set(toolkit.async_functions) == {
             "run_python",
-            "list_sandbox_files",
             "export_artifact",
         }
 
@@ -602,9 +664,14 @@ class TestToolkitAndBridgeModule:
             sb_name = mgr.sandbox_name()
             backend.files[sb_name]["/sandbox/outputs/report.png"] = b"\x89PNG\r\n\x1a\n"
 
-            listed = json.loads(await toolkit.list_sandbox_files("all"))
-            assert len(listed["files"]["data"]) == 1
-            assert len(listed["files"]["outputs"]) == 1
+            data_entries = await backend.list_files(
+                sb_name, mgr.config.data_dir, workspace="default", python_bin="/usr/bin/python3"
+            )
+            out_entries = await backend.list_files(
+                sb_name, mgr.config.outputs_dir, workspace="default", python_bin="/usr/bin/python3"
+            )
+            assert len(data_entries) == 1
+            assert len(out_entries) == 1
 
             # Blocked: trying to export from /sandbox/data or traversal
             err_data = json.loads(await toolkit.export_artifact("/sandbox/data/raw.csv"))
@@ -674,6 +741,156 @@ class TestToolkitAndBridgeModule:
         assert len(events) == 1
         assert events[0].event_name == EVENT_SANDBOX_EGRESS_UPDATED
         assert events[0].payload["host"] == "public.example.com"
+
+    async def test_workspace_sync_fail_closed_and_missing_dir_graceful(
+        self, tmp_path: Path
+    ) -> None:
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+
+        with pytest.raises(ValueError, match="host_workspace_dir"):
+            OpenShellSandboxToolkit(mgr, workspace_sync=WorkspaceSyncMode.READ_ONLY)
+
+        with pytest.raises(ValueError, match="host_workspace_dir"):
+            OpenShellSandboxToolkit(mgr, workspace_sync="read-write")
+
+        # Non-existent host_workspace_dir must not crash sync-IN
+        missing_dir = tmp_path / "does-not-exist-yet"
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=missing_dir,
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+        )
+        res = json.loads(await tk.run_python("print(1)", purpose="smoke"))
+        assert res["status"] == "success"
+        assert not any(c[0] == "upload_file" for c in backend.calls)
+
+    async def test_workspace_sync_incremental_filtering_and_recreation_reset(
+        self, tmp_path: Path
+    ) -> None:
+        ws = tmp_path / "workspace"
+        ws.mkdir()
+        (ws / "notes.md").write_text("hello", encoding="utf-8")
+        (ws / ".env.example").write_text("API_KEY=placeholder\n", encoding="utf-8")
+        (ws / ".env.sample").write_text("SAMPLE=1\n", encoding="utf-8")
+
+        # Secrets and junk directories that MUST be excluded
+        (ws / ".env").write_text("SECRET=123\n", encoding="utf-8")
+        (ws / ".env.local").write_text("SECRET=456\n", encoding="utf-8")
+        (ws / "private.pem").write_text("PRIVATE KEY", encoding="utf-8")
+        (ws / "server.key").write_text("KEY", encoding="utf-8")
+        (ws / "id_rsa").write_text("SSH", encoding="utf-8")
+        (ws / "id_ed25519.pub").write_text("SSH", encoding="utf-8")
+        (ws / "credentials.json").write_text("{}", encoding="utf-8")
+        (ws / ".npmrc").write_text("//token", encoding="utf-8")
+        for junk_dir in (".git", "__pycache__", ".venv", "node_modules", ".pytest_cache"):
+            d = ws / junk_dir
+            d.mkdir()
+            (d / "ignored.txt").write_text("junk", encoding="utf-8")
+
+        # Symlink pointing outside host_workspace_dir MUST be blocked
+        outside = tmp_path / "outside_secret.txt"
+        outside.write_text("top-secret", encoding="utf-8")
+        (ws / "escape_link.txt").symlink_to(outside)
+
+        # Oversized file MUST be skipped
+        (ws / "huge.bin").write_bytes(b"x" * 2048)
+
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+            workspace_max_file_bytes=512,
+        )
+
+        # First run_python uploads only allowed files and reports synced_workspace_files
+        r1 = json.loads(await tk.run_python("print(1)", purpose="first"))
+        sb_name = mgr.sandbox_name()
+        uploaded_paths = sorted(backend.files[sb_name])
+        assert uploaded_paths == [
+            "/sandbox/workspace/.env.example",
+            "/sandbox/workspace/.env.sample",
+            "/sandbox/workspace/notes.md",
+        ]
+        assert r1["synced_workspace_files"] == uploaded_paths
+        upload_count_1 = sum(1 for c in backend.calls if c[0] == "upload_file")
+        assert upload_count_1 == 3
+
+        # Second run_python with no changes performs ZERO uploads and omits synced_workspace_files
+        r2 = json.loads(await tk.run_python("print(2)", purpose="second"))
+        assert "synced_workspace_files" not in r2
+        assert sum(1 for c in backend.calls if c[0] == "upload_file") == 3
+
+        # Mid-session nested subdirectory file added by user / another tool appears on next run_python
+        nested = ws / "reports" / "2026"
+        nested.mkdir(parents=True)
+        (nested / "q4.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        r3 = json.loads(await tk.run_python("print(3)", purpose="nested"))
+        assert r3["synced_workspace_files"] == ["/sandbox/workspace/reports/2026/q4.csv"]
+        assert any(
+            c[0] == "ensure_directories" and "/sandbox/workspace/reports/2026" in c[1][1]
+            for c in backend.calls
+        )
+        assert sum(1 for c in backend.calls if c[0] == "upload_file") == 4
+        assert "/sandbox/workspace/reports/2026/q4.csv" in backend.files[sb_name]
+
+        # External sandbox deletion + recreation bumps generation and re-syncs all workspace files
+        backend.states.pop(sb_name)
+        backend.files.pop(sb_name)
+        r4 = json.loads(await tk.run_python("print(4)", purpose="after-external-recreate"))
+        assert len(r4["synced_workspace_files"]) == 4
+        assert sum(1 for c in backend.calls if c[0] == "upload_file") == 8
+
+        # Synced files list in run_python JSON is capped at 20 with total count reported
+        many_dir = ws / "bulk"
+        many_dir.mkdir()
+        for i in range(25):
+            (many_dir / f"f{i:02d}.txt").write_text("v", encoding="utf-8")
+        r5 = json.loads(await tk.run_python("print(5)", purpose="bulk"))
+        assert len(r5["synced_workspace_files"]) == 20
+        assert r5["synced_workspace_files_total"] == 25
+
+    async def test_workspace_sync_read_write_syncs_outputs_without_loopback(
+        self, tmp_path: Path
+    ) -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "input.txt").write_text("raw", encoding="utf-8")
+        # Pre-existing host outputs/ dir must NOT be synced into /sandbox/workspace/outputs/
+        (ws / "outputs").mkdir()
+        (ws / "outputs" / "old_host_output.txt").write_text("old", encoding="utf-8")
+
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_WRITE,
+        )
+
+        # Simulate sandbox script writing to /sandbox/outputs/sub/chart.txt
+        orig_exec = backend.exec_python
+
+        async def _exec_and_write(name: str, code: str, **kwargs: Any) -> ExecResult:
+            res = await orig_exec(name, code, **kwargs)
+            backend.files.setdefault(name, {})["/sandbox/outputs/sub/chart.txt"] = b"chart-v1"
+            return res
+
+        backend.exec_python = _exec_and_write  # type: ignore[method-assign]
+
+        await tk.run_python("print('gen')", purpose="generate output")
+        sb_name = mgr.sandbox_name()
+        assert "/sandbox/workspace/outputs/old_host_output.txt" not in backend.files[sb_name]
+        assert (ws / "outputs" / "sub" / "chart.txt").read_bytes() == b"chart-v1"
+        downloads_1 = sum(1 for c in backend.calls if c[0] == "download_file")
+        assert downloads_1 == 1
+
+        # Running again without changing sandbox output does not re-download and does not sync-IN outputs/
+        await tk.run_python("print('noop')", purpose="second")
+        assert sum(1 for c in backend.calls if c[0] == "download_file") == 1
+        assert "/sandbox/workspace/outputs/sub/chart.txt" not in backend.files[sb_name]
 
 
 # ── 6. OpenShellBackend policy YAML, CLI args, stream exec, lifecycle ────
@@ -850,6 +1067,72 @@ class TestOpenShellBackend:
         assert "429" in result.recovery_hint
         assert len(heartbeats) >= 1
 
+    async def test_exec_python_auto_stages_scripts_over_24_kib(self) -> None:
+        @dataclass
+        class _Final:
+            exit_code: int
+            stdout: str = "ok\n"
+            stderr: str = ""
+
+        seen_commands: list[list[str]] = []
+
+        class _FakeClient:
+            def exec_stream(self, sandbox: str, command: list[str], **kwargs: Any):
+                seen_commands.append(list(command))
+                yield _Final(exit_code=0, stdout="ok\n", stderr="")
+
+        backend = OpenShellBackend(client=_FakeClient())
+        uploaded: list[tuple[Path, str, str]] = []
+
+        async def _fake_upload(
+            name: str,
+            local_path: Path,
+            sandbox_path: str,
+            *,
+            workspace: str,
+            allowed_root: str = "/sandbox/data",
+        ) -> str:
+            assert local_path.is_file()
+            uploaded.append((local_path, sandbox_path, allowed_root))
+            return sandbox_path
+
+        with patch.object(backend, "upload_file", side_effect=_fake_upload):
+            # Small script runs inline directly via -c with zero uploads
+            small_res = await backend.exec_python(
+                "sb-abcdef012345",
+                "print('small')",
+                workspace="default",
+                python_bin="/opt/analytics-venv/bin/python",
+                timeout_seconds=10,
+                max_output_bytes=4096,
+            )
+            assert small_res.exit_code == 0
+            assert uploaded == []
+            assert seen_commands[0][2] == "print('small')"
+
+            # Large script (> 24 KiB) auto-uploads to /tmp and runs via runpy.run_path
+            large_code = "# " + ("X" * (MAX_INLINE_CODE_BYTES + 2048)) + "\nprint('big')\n"
+            big_res = await backend.exec_python(
+                "sb-abcdef012345",
+                large_code,
+                workspace="default",
+                python_bin="/opt/analytics-venv/bin/python",
+                timeout_seconds=10,
+                max_output_bytes=4096,
+            )
+            assert big_res.exit_code == 0
+            assert len(uploaded) == 1
+            local_tmp, remote_script, allowed_root = uploaded[0]
+            assert allowed_root == "/tmp"
+            assert remote_script.startswith("/tmp/_ah_exec_") and remote_script.endswith(".py")
+            # Local temp file must be cleaned up
+            assert not local_tmp.exists()
+            bootstrap = seen_commands[1][2]
+            assert len(bootstrap.encode("utf-8")) < 512
+            assert "runpy.run_path" in bootstrap
+            assert "os.unlink" in bootstrap
+            assert remote_script in bootstrap
+
     def test_detect_recovery_hint_cases(self) -> None:
         hint_timeout = detect_recovery_hint(124, "", "", timed_out=True)
         assert hint_timeout is not None and "timed out" in hint_timeout.lower()
@@ -905,7 +1188,7 @@ class TestInstructionsAndArtifacts:
         assert "manifest.json" in compute_text
         assert "pd.to_datetime" in compute_text
         assert ".fetchall()" in compute_text
-        assert "list_sandbox_files" in compute_text
+        assert ".rglob('*')" in compute_text
         assert "pip" in compute_text
 
         egress_text = build_sandbox_instructions(
@@ -921,10 +1204,17 @@ class TestInstructionsAndArtifacts:
         assert "request_egress_domain" in egress_text
         assert "Office & Document Runtime" not in compute_text
 
-        office_text = build_sandbox_instructions(SandboxConfig.office_preset())
+        office_text = build_sandbox_instructions(
+            SandboxConfig.office_preset(),
+            workspace_sync=WorkspaceSyncMode.READ_WRITE,
+            workspace_sandbox_dir="/sandbox/workspace",
+        )
         assert "Office & Document Runtime" in office_text
         assert "NODE_PATH=/usr/local/lib/node_modules" in office_text
         assert "/usr/local/share/pw-browsers" in office_text
+        assert "Host Workspace Auto-Sync (`read-write`)" in office_text
+        assert "/sandbox/workspace/" in office_text
+        assert "synced_workspace_files" in office_text
 
     def test_dockerfile_three_tier_targets_and_workflow_matrix(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
