@@ -147,9 +147,9 @@ sudo systemctl restart openshell-gateway
 
 | 档位 | 镜像标签 | 预估体积 | 预设配置 | 内置能力 |
 |---|---|---|---|---|
-| `slim` | `ghcr.io/brikerman/agno-harness-sandbox:slim` | ~250 MB | `SandboxConfig.slim_preset()` | Python 3.12、`httpx`、`requests`、`beautifulsoup4`、`lxml`、`openpyxl`、`pydantic`、`pyyaml`、`orjson` |
-| `analytics` | `ghcr.io/brikerman/agno-harness-sandbox:latest` | ~1.5 GB | `SandboxConfig()` | `slim` + `duckdb`、`pyarrow`、`pandas`、`numpy`、`matplotlib`、`pillow`、`scipy`、`fonts-wqy-zenhei`、`MPLBACKEND=Agg` |
-| `office` | `ghcr.io/brikerman/agno-harness-sandbox:office` | ~4.2 GB | `SandboxConfig.office_preset()` | `analytics` + Node.js 22（`NODE_PATH=/usr/local/lib/node_modules`，内置 `pptxgenjs`、`sharp`）、`python-pptx`、Playwright Chromium（`/usr/local/share/pw-browsers`）、LibreOffice Impress、`poppler-utils`、`fonts-noto-cjk`、`markitdown`、`pdfplumber` |
+| `slim` | `ghcr.io/brikerman/agno-harness-sandbox:slim` | ~195 MB | `SandboxConfig.slim_preset()` | Python 3.12、`httpx`、`requests`、`beautifulsoup4`、`lxml`、`openpyxl`、`pydantic`、`pyyaml`、`orjson` |
+| `analytics` | `ghcr.io/brikerman/agno-harness-sandbox:latest` | ~870 MB | `SandboxConfig()` | `slim` + `duckdb`、`pyarrow`、`pandas`、`numpy`、`matplotlib`、`pillow`、`scipy`、`fonts-wqy-zenhei`、`MPLBACKEND=Agg` |
+| `office` | `ghcr.io/brikerman/agno-harness-sandbox:office` | ~2.5 GB | `SandboxConfig.office_preset()` | `analytics` + Node.js 22（`NODE_PATH=/usr/local/lib/node_modules`，内置 `pptxgenjs`、`sharp`）、`python-pptx`、Playwright Chromium（`/usr/local/share/pw-browsers`）、LibreOffice Impress、`poppler-utils`、`fonts-noto-cjk`、`markitdown`、`pdfplumber` |
 
 ```python
 from agno_harness import SandboxConfig
@@ -159,22 +159,34 @@ analytics_cfg = SandboxConfig()  # 默认 :latest
 office_cfg = SandboxConfig.office_preset()  # cpu="4", memory="4Gi", /var 只读, /usr/bin/node
 ```
 
-如需追加业务专属依赖，可基于任意档位镜像进行两阶段扩展：
+### 基于官方镜像使用 `uv` 追加依赖
+
+出于 fail-closed 供应链隔离考虑，官方运行镜像均不包含 `uv` 与 `pip`，且 `/opt/analytics-venv` 在 Landlock 下处于只读保护，避免沙箱代码在运行期修改自身环境。
+
+如需在 `:slim`、`:latest` 或 `:office` 基础上追加业务 Python 依赖且不在最终镜像中残留 `uv`，可在 `docker build` 阶段通过 BuildKit `--mount` 临时挂载 `uv` 二进制：
 
 ```dockerfile
 FROM ghcr.io/astral-sh/uv:0.7 AS uv-bin
-FROM ghcr.io/brikerman/agno-harness-sandbox:latest AS builder
+FROM ghcr.io/brikerman/agno-harness-sandbox:latest
 
 USER root
-COPY --from=uv-bin /uv /usr/local/bin/uv
-RUN uv pip install --python /opt/analytics-venv/bin/python --no-cache \
-        scikit-learn statsmodels
-
-FROM ghcr.io/brikerman/agno-harness-sandbox:latest
-COPY --from=builder /opt/analytics-venv /opt/analytics-venv
+RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --python /opt/analytics-venv/bin/python --no-cache \
+      scikit-learn jieba && \
+    chmod -R a+rX /opt/analytics-venv
+USER sandbox
 ```
 
-随后在 `SandboxConfig(image="your-registry/analytics-sandbox:1.0")` 中指定新镜像，并将新增包名加入 `preinstalled_packages` 提示给模型。
+如构建环境位于国内或私有 PyPI 镜像之后，可在 `uv pip install` 中追加 `--default-index https://your-mirror/simple`。随后在 `SandboxConfig` 中指定自定义镜像，并将新增包名加入 `preinstalled_packages`，让模型在系统提示中知晓可用依赖：
+
+```python
+from agno_harness import DEFAULT_PREINSTALLED_PACKAGES, SandboxConfig
+
+config = SandboxConfig(
+    image="your-registry/custom-sandbox:v1",
+    preinstalled_packages=[*DEFAULT_PREINSTALLED_PACKAGES, "scikit-learn", "jieba"],
+)
+```
 
 ---
 

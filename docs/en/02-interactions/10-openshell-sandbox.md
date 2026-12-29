@@ -148,9 +148,9 @@ All three official images are built from a single multi-target [`resources/templ
 
 | Tier | Image tag | Approx. size | Preset | Included stack |
 |---|---|---|---|---|
-| `slim` | `ghcr.io/brikerman/agno-harness-sandbox:slim` | ~250 MB | `SandboxConfig.slim_preset()` | Python 3.12, `httpx`, `requests`, `beautifulsoup4`, `lxml`, `openpyxl`, `pydantic`, `pyyaml`, `orjson` |
-| `analytics` | `ghcr.io/brikerman/agno-harness-sandbox:latest` | ~1.5 GB | `SandboxConfig()` | `slim` + `duckdb`, `pyarrow`, `pandas`, `numpy`, `matplotlib`, `pillow`, `scipy`, `fonts-wqy-zenhei`, `MPLBACKEND=Agg` |
-| `office` | `ghcr.io/brikerman/agno-harness-sandbox:office` | ~4.2 GB | `SandboxConfig.office_preset()` | `analytics` + Node.js 22 (`NODE_PATH=/usr/local/lib/node_modules` with `pptxgenjs`, `sharp`), `python-pptx`, Playwright Chromium (`/usr/local/share/pw-browsers`), LibreOffice Impress, `poppler-utils`, `fonts-noto-cjk`, `markitdown`, `pdfplumber` |
+| `slim` | `ghcr.io/brikerman/agno-harness-sandbox:slim` | ~195 MB | `SandboxConfig.slim_preset()` | Python 3.12, `httpx`, `requests`, `beautifulsoup4`, `lxml`, `openpyxl`, `pydantic`, `pyyaml`, `orjson` |
+| `analytics` | `ghcr.io/brikerman/agno-harness-sandbox:latest` | ~870 MB | `SandboxConfig()` | `slim` + `duckdb`, `pyarrow`, `pandas`, `numpy`, `matplotlib`, `pillow`, `scipy`, `fonts-wqy-zenhei`, `MPLBACKEND=Agg` |
+| `office` | `ghcr.io/brikerman/agno-harness-sandbox:office` | ~2.5 GB | `SandboxConfig.office_preset()` | `analytics` + Node.js 22 (`NODE_PATH=/usr/local/lib/node_modules` with `pptxgenjs`, `sharp`), `python-pptx`, Playwright Chromium (`/usr/local/share/pw-browsers`), LibreOffice Impress, `poppler-utils`, `fonts-noto-cjk`, `markitdown`, `pdfplumber` |
 
 ```python
 from agno_harness import SandboxConfig
@@ -160,22 +160,34 @@ analytics_cfg = SandboxConfig()  # default :latest
 office_cfg = SandboxConfig.office_preset()  # cpu="4", memory="4Gi", /var RO, /usr/bin/node
 ```
 
-To add domain-specific packages without rebuilding from scratch, extend any tier with a two-stage `Dockerfile`:
+### Extending the Sandbox Image with `uv`
+
+`uv` and `pip` are intentionally omitted from all runtime images for fail-closed supply-chain isolation, and `/opt/analytics-venv` is mounted read-only under Landlock so sandboxed code cannot mutate its own environment at runtime.
+
+To add domain-specific Python packages on top of `:slim`, `:latest`, or `:office` without leaving `uv` behind in the final image, mount the `uv` binary transiently during `docker build`:
 
 ```dockerfile
 FROM ghcr.io/astral-sh/uv:0.7 AS uv-bin
-FROM ghcr.io/brikerman/agno-harness-sandbox:latest AS builder
+FROM ghcr.io/brikerman/agno-harness-sandbox:latest
 
 USER root
-COPY --from=uv-bin /uv /usr/local/bin/uv
-RUN uv pip install --python /opt/analytics-venv/bin/python --no-cache \
-        scikit-learn statsmodels
-
-FROM ghcr.io/brikerman/agno-harness-sandbox:latest
-COPY --from=builder /opt/analytics-venv /opt/analytics-venv
+RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --python /opt/analytics-venv/bin/python --no-cache \
+      scikit-learn jieba && \
+    chmod -R a+rX /opt/analytics-venv
+USER sandbox
 ```
 
-Point `SandboxConfig(image="your-registry/analytics-sandbox:1.0")` at your custom image and append the extra package names to `preinstalled_packages` so the agent knows they are available.
+If you are building behind a PyPI mirror, add `--default-index https://your-mirror/simple` to `uv pip install`. Then configure `SandboxConfig` with your image tag and advertise the extra packages so the agent's system prompt knows they are available:
+
+```python
+from agno_harness import DEFAULT_PREINSTALLED_PACKAGES, SandboxConfig
+
+config = SandboxConfig(
+    image="your-registry/custom-sandbox:v1",
+    preinstalled_packages=[*DEFAULT_PREINSTALLED_PACKAGES, "scikit-learn", "jieba"],
+)
+```
 
 ---
 
