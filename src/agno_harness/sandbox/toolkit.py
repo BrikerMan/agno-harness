@@ -41,7 +41,12 @@ from .module import (
     SandboxProgressEvent,
 )
 from .naming import validate_sandbox_subpath
-from .redaction import SecretRedactor, filter_dotenv_content, harvest_dotenv_secrets
+from .redaction import (
+    SecretRedactor,
+    filter_dotenv_content,
+    harvest_dotenv_secrets,
+    is_nontrivial_secret,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,21 +92,45 @@ _SYNC_SECRET_GLOBS: tuple[str, ...] = (
 )
 
 _REDACT_TEXT_MAX_BYTES = 5 * 1024 * 1024
-_REDACT_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+_MAX_TRACKED_SANDBOX_STATE = 256
+# Unambiguous binary container extensions fast-skipped by deliverable redaction;
+# all other files <= 5 MiB without NUL bytes that decode cleanly as UTF-8 are scanned.
+_BINARY_SKIP_EXTENSIONS: frozenset[str] = frozenset(
     {
-        ".txt",
-        ".json",
-        ".csv",
-        ".tsv",
-        ".md",
-        ".yaml",
-        ".yml",
-        ".log",
-        ".html",
-        ".svg",
-        ".xml",
-        ".ini",
-        ".toml",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".xlsx",
+        ".pptx",
+        ".docx",
+        ".zip",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".tar",
+        ".parquet",
+        ".duckdb",
+        ".pyc",
+        ".pyo",
+        ".so",
+        ".dylib",
+        ".dll",
+        ".exe",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".mp3",
+        ".mp4",
+        ".mov",
+        ".avi",
+        ".wasm",
+        ".sqlite",
+        ".db",
     }
 )
 
@@ -194,7 +223,8 @@ class OpenShellSandboxToolkit(Toolkit):
             else self.config.workspace_dotenv_allowed_keys
         )
         self.redact_output = bool(redact_output)
-        self.redactor = SecretRedactor(secrets=redact_secrets or ())
+        self._explicit_secrets: tuple[str, ...] = tuple(redact_secrets or ())
+        self.redactor = SecretRedactor(secrets=self._explicit_secrets)
 
         if self.workspace_allow_dotenv:
             if self.workspace_dotenv_allowed_keys is not None:
@@ -225,6 +255,7 @@ class OpenShellSandboxToolkit(Toolkit):
         self._sync_out_snapshots: dict[str, dict[str, tuple[int, str | None]]] = {}
         self._created_sync_dirs: dict[str, set[str]] = {}
         self._harvested_env_by_sandbox: dict[str, dict[str, set[str]]] = {}
+        self._sandbox_redactors: dict[str, SecretRedactor] = {}
 
         dynamic_egress_enabled = (
             self.config.mode == SandboxMode.SCOPED_EGRESS
@@ -267,25 +298,64 @@ class OpenShellSandboxToolkit(Toolkit):
             **toolkit_kwargs,
         )
 
-    def _refresh_redactor(self) -> None:
-        all_harvested: set[str] = set()
-        for per_file in self._harvested_env_by_sandbox.values():
-            for values in per_file.values():
-                all_harvested.update(values)
-        self.redactor.set_harvested_secrets(all_harvested)
+    def _evict_sandbox_state(self, sandbox_name: str) -> None:
+        self._sync_generations.pop(sandbox_name, None)
+        self._sync_in_snapshots.pop(sandbox_name, None)
+        self._sync_out_snapshots.pop(sandbox_name, None)
+        self._created_sync_dirs.pop(sandbox_name, None)
+        self._harvested_env_by_sandbox.pop(sandbox_name, None)
+        self._sandbox_redactors.pop(sandbox_name, None)
 
-    def _redact_text(self, text: str) -> str:
+    def _prune_stale_sandboxes(self, *, keep: str | None = None) -> None:
+        if len(self._sync_generations) <= _MAX_TRACKED_SANDBOX_STATE:
+            return
+        for name in list(self._sync_generations):
+            if len(self._sync_generations) <= _MAX_TRACKED_SANDBOX_STATE:
+                break
+            if name == keep or self.session_manager.is_active(name):
+                continue
+            self._evict_sandbox_state(name)
+
+    def _refresh_sandbox_redactor(self, sandbox_name: str) -> None:
+        harvested: set[str] = set()
+        for values in self._harvested_env_by_sandbox.get(sandbox_name, {}).values():
+            harvested.update(values)
+        if not harvested:
+            self._sandbox_redactors.pop(sandbox_name, None)
+            return
+        scoped = self._sandbox_redactors.get(sandbox_name)
+        if scoped is None:
+            scoped = SecretRedactor(secrets=self._explicit_secrets)
+            self._sandbox_redactors[sandbox_name] = scoped
+        scoped.set_harvested_secrets(harvested)
+
+    def redactor_for(self, sandbox_name: str | None) -> SecretRedactor:
+        """Return the per-sandbox ``SecretRedactor`` (or base explicit-only redactor)."""
+        if sandbox_name is None:
+            return self.redactor
+        self._ensure_sync_generation(sandbox_name)
+        return self._sandbox_redactors.get(sandbox_name, self.redactor)
+
+    def _redact_text(self, text: str, *, sandbox_name: str | None = None) -> str:
         if not self.redact_output or not text:
             return text
-        return self.redactor.redact(text)
+        return self.redactor_for(sandbox_name).redact(text)
 
-    def _redact_file_if_text(self, local_path: Path, *, source_path: str | None = None) -> bool:
-        """Scan small text deliverables through ``self.redactor`` before leaving them on host."""
+    def _redact_file_if_text(
+        self,
+        local_path: Path,
+        *,
+        source_path: str | None = None,
+        sandbox_name: str | None = None,
+        display_path: Path | None = None,
+    ) -> bool:
+        """Scan small non-binary UTF-8 deliverables through the sandbox-scoped redactor."""
         if not self.redact_output or not local_path.is_file():
             return False
-        local_ext = local_path.suffix.lower()
+        target_for_ext = display_path if display_path is not None else local_path
+        dest_ext = target_for_ext.suffix.lower()
         source_ext = posixpath.splitext(source_path)[1].lower() if source_path else ""
-        if local_ext not in _REDACT_TEXT_EXTENSIONS and source_ext not in _REDACT_TEXT_EXTENSIONS:
+        if dest_ext in _BINARY_SKIP_EXTENSIONS or source_ext in _BINARY_SKIP_EXTENSIONS:
             return False
         try:
             if local_path.stat().st_size > _REDACT_TEXT_MAX_BYTES:
@@ -299,14 +369,61 @@ class OpenShellSandboxToolkit(Toolkit):
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return False
-        redacted = self.redactor.redact(text)
+        redacted = self.redactor_for(sandbox_name).redact(text)
         if redacted == text:
             return False
         local_path.write_bytes(redacted.encode("utf-8"))
         logger.warning(
-            "Redacted secret-like content from persisted deliverable %r.", str(local_path)
+            "Redacted secret-like content from persisted deliverable %r.",
+            str(target_for_ext),
         )
         return True
+
+    async def _download_and_redact_atomic(
+        self,
+        sandbox_name: str,
+        sandbox_source: str,
+        local_target: Path,
+        *,
+        allowed_root: str,
+    ) -> Path:
+        """Download into a private 0o600 temp file, redact, then atomically replace ``local_target``."""
+        local_target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        downloaded: Path | None = None
+        moved = False
+        try:
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=".ah_dl_",
+                dir=str(local_target.parent),
+            )
+            tmp_path = Path(raw_tmp)
+            os.close(fd)
+            os.chmod(tmp_path, 0o600)
+            downloaded = await self.session_manager.backend.download_file(
+                sandbox_name,
+                sandbox_source,
+                tmp_path,
+                workspace=self.config.workspace,
+                allowed_root=allowed_root,
+            )
+            self._redact_file_if_text(
+                downloaded,
+                source_path=sandbox_source,
+                sandbox_name=sandbox_name,
+                display_path=local_target,
+            )
+            os.replace(downloaded, local_target)
+            moved = True
+            return local_target
+        finally:
+            if not moved:
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink()
+                if downloaded is not None and downloaded != tmp_path:
+                    with contextlib.suppress(OSError):
+                        downloaded.unlink()
 
     async def _emit(self, event_name: str, payload: dict[str, Any]) -> None:
         channel = current_channel()
@@ -339,12 +456,14 @@ class OpenShellSandboxToolkit(Toolkit):
     def _ensure_sync_generation(self, sandbox_name: str) -> None:
         gen = self.session_manager.generation(sandbox_name)
         if self._sync_generations.get(sandbox_name) != gen:
+            self._sync_generations.pop(sandbox_name, None)
             self._sync_generations[sandbox_name] = gen
             self._sync_in_snapshots[sandbox_name] = {}
             self._sync_out_snapshots[sandbox_name] = {}
             self._created_sync_dirs[sandbox_name] = set()
             self._harvested_env_by_sandbox[sandbox_name] = {}
-            self._refresh_redactor()
+            self._sandbox_redactors.pop(sandbox_name, None)
+            self._prune_stale_sandboxes(keep=sandbox_name)
 
     async def _sync_workspace_in(self, sandbox_name: str) -> list[str]:
         """Incrementally upload new or changed host workspace files into ``workspace_sandbox_dir``."""
@@ -361,7 +480,6 @@ class OpenShellSandboxToolkit(Toolkit):
             snapshot = self._sync_in_snapshots.setdefault(sandbox_name, {})
             created_dirs = self._created_sync_dirs.setdefault(sandbox_name, set())
             harvested_map = self._harvested_env_by_sandbox.setdefault(sandbox_name, {})
-            seen_dotenv_files: set[str] = set()
             pending: list[
                 tuple[str, Path | None, bytes | None, str, tuple[int, int] | tuple[int, str]]
             ] = []
@@ -425,10 +543,12 @@ class OpenShellSandboxToolkit(Toolkit):
                             )
                             continue
                         try:
-                            raw_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+                            raw_text = resolved_file.read_text(
+                                encoding="utf-8-sig", errors="replace"
+                            )
                         except OSError:
                             continue
-                        filtered_text, _kept = filter_dotenv_content(
+                        filtered_text, kept = filter_dotenv_content(
                             raw_text, self.workspace_dotenv_allowed_keys
                         )
                         filtered_bytes = filtered_text.encode("utf-8")
@@ -449,8 +569,7 @@ class OpenShellSandboxToolkit(Toolkit):
                             )
                             continue
                         cumulative_bytes += size
-                        seen_dotenv_files.add(rel_posix)
-                        harvested_map[rel_posix] = harvest_dotenv_secrets(filtered_text)
+                        harvested_map[rel_posix] = {v for _k, v in kept if is_nontrivial_secret(v)}
                         digest = hashlib.sha256(filtered_bytes).hexdigest()
                         sig: tuple[int, int] | tuple[int, str] = (size, digest)
                         if snapshot.get(rel_posix) == sig:
@@ -480,16 +599,16 @@ class OpenShellSandboxToolkit(Toolkit):
                     cumulative_bytes += size
 
                     sig = (size, mtime_ns)
-                    if is_dotenv:
-                        seen_dotenv_files.add(rel_posix)
-                        if snapshot.get(rel_posix) != sig or rel_posix not in harvested_map:
-                            try:
-                                raw_text = resolved_file.read_text(
-                                    encoding="utf-8", errors="replace"
-                                )
-                                harvested_map[rel_posix] = harvest_dotenv_secrets(raw_text)
-                            except OSError:
-                                harvested_map.pop(rel_posix, None)
+                    if is_dotenv and (
+                        snapshot.get(rel_posix) != sig or rel_posix not in harvested_map
+                    ):
+                        try:
+                            raw_text = resolved_file.read_text(
+                                encoding="utf-8-sig", errors="replace"
+                            )
+                            harvested_map[rel_posix] = harvest_dotenv_secrets(raw_text)
+                        except OSError:
+                            pass
 
                     if snapshot.get(rel_posix) == sig:
                         continue
@@ -499,9 +618,10 @@ class OpenShellSandboxToolkit(Toolkit):
                     )
                     pending.append((rel_posix, resolved_file, None, target_sandbox_path, sig))
 
-            for stale_env in set(harvested_map) - seen_dotenv_files:
-                harvested_map.pop(stale_env, None)
-            self._refresh_redactor()
+            # Retain previously harvested .env* secrets for the current sandbox
+            # generation even if deleted on host, since synced copies still exist
+            # inside the sandbox until recreation.
+            self._refresh_sandbox_redactor(sandbox_name)
 
             if not pending:
                 return []
@@ -530,8 +650,8 @@ class OpenShellSandboxToolkit(Toolkit):
                             prefix=".ah_dotenv_",
                             delete=False,
                         ) as tmp_file:
-                            tmp_file.write(filtered_payload)
                             tmp_path = Path(tmp_file.name)
+                            tmp_file.write(filtered_payload)
                         await self.session_manager.backend.upload_file(
                             sandbox_name,
                             tmp_path,
@@ -646,15 +766,12 @@ class OpenShellSandboxToolkit(Toolkit):
                 if not local_target.is_relative_to(host_outputs_dir):
                     continue
 
-                local_target.parent.mkdir(parents=True, exist_ok=True)
-                saved = await self.session_manager.backend.download_file(
+                saved = await self._download_and_redact_atomic(
                     sandbox_name,
                     normalized,
                     local_target,
-                    workspace=self.config.workspace,
                     allowed_root=self.config.outputs_dir,
                 )
-                self._redact_file_if_text(saved, source_path=normalized)
                 out_snapshot[rel] = sig
                 downloaded.append(saved)
 
@@ -743,7 +860,7 @@ class OpenShellSandboxToolkit(Toolkit):
                 )
                 self.session_manager.touch(sandbox_name)
             except Exception as exc:
-                redacted_error = self._redact_text(str(exc))
+                redacted_error = self._redact_text(str(exc), sandbox_name=sandbox_name)
                 await self._emit(
                     EVENT_SANDBOX_EXEC_FINISHED,
                     {
@@ -770,15 +887,19 @@ class OpenShellSandboxToolkit(Toolkit):
                 try:
                     await self._sync_workspace_out(sandbox_name)
                 except Exception as exc:
-                    redacted_sync_err = self._redact_text(str(exc))
+                    redacted_sync_err = self._redact_text(str(exc), sandbox_name=sandbox_name)
                     logger.warning(
                         "Workspace sync-OUT failed for %s: %s", sandbox_name, redacted_sync_err
                     )
                     workspace_sync_error = redacted_sync_err
 
-        redacted_stdout = self._redact_text(result.stdout)
-        redacted_stderr = self._redact_text(result.stderr)
-        redacted_hint = self._redact_text(result.recovery_hint) if result.recovery_hint else None
+        redacted_stdout = self._redact_text(result.stdout, sandbox_name=sandbox_name)
+        redacted_stderr = self._redact_text(result.stderr, sandbox_name=sandbox_name)
+        redacted_hint = (
+            self._redact_text(result.recovery_hint, sandbox_name=sandbox_name)
+            if result.recovery_hint
+            else None
+        )
 
         await self._emit(
             EVENT_SANDBOX_EXEC_FINISHED,
@@ -911,14 +1032,36 @@ class OpenShellSandboxToolkit(Toolkit):
 
         sandbox_name = await self.session_manager.ensure_ready()
         with self.session_manager.mark_active(sandbox_name):
-            downloaded_path = await self.session_manager.backend.download_file(
+            entries = await self.session_manager.backend.list_files(
+                sandbox_name,
+                self.config.outputs_dir,
+                workspace=self.config.workspace,
+                python_bin=self.config.python_bin,
+            )
+            regular_paths: set[str] = set()
+            for entry in entries:
+                with contextlib.suppress(ValueError):
+                    regular_paths.add(validate_sandbox_subpath(entry.path, self.config.outputs_dir))
+            if normalized_source not in regular_paths:
+                return json.dumps(
+                    {
+                        "status": "error",
+                        "sandbox_path": normalized_source,
+                        "error": (
+                            f"Export refused: {normalized_source!r} is missing, a symlink, "
+                            "or not a regular file under the sandbox outputs directory."
+                        ),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+
+            downloaded_path = await self._download_and_redact_atomic(
                 sandbox_name,
                 normalized_source,
                 local_target,
-                workspace=self.config.workspace,
                 allowed_root=self.config.outputs_dir,
             )
-        self._redact_file_if_text(downloaded_path, source_path=normalized_source)
         size_bytes = downloaded_path.stat().st_size if downloaded_path.exists() else 0
 
         await self._emit(

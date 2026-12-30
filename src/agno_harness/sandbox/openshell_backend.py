@@ -62,6 +62,29 @@ print(json.dumps(entries))
 """
 
 
+_VERIFY_REGULAR_FILE_SCRIPT_TEMPLATE = """\
+import os
+import stat
+import sys
+
+target = {target_literal}
+root = {root_literal}
+try:
+    st = os.lstat(target)
+except OSError as exc:
+    sys.stderr.write(f"missing_or_unreadable: {{exc}}\\n")
+    raise SystemExit(2)
+if not stat.S_ISREG(st.st_mode):
+    sys.stderr.write("not_regular_file\\n")
+    raise SystemExit(3)
+real_root = os.path.realpath(root)
+real_target = os.path.realpath(target)
+if os.path.commonpath([real_root, real_target]) != real_root or real_target == real_root:
+    sys.stderr.write("escapes_allowed_root\\n")
+    raise SystemExit(4)
+"""
+
+
 def _import_openshell() -> Any:
     try:
         import openshell
@@ -818,6 +841,33 @@ class OpenShellBackend:
         allowed_root: str = "/sandbox/outputs",
     ) -> Path:
         normalized_source = validate_sandbox_subpath(sandbox_path, allowed_root)
+        clean_root = validate_sandbox_subpath(allowed_root, allowed_root, allow_root=True)
+        verify_script = _VERIFY_REGULAR_FILE_SCRIPT_TEMPLATE.format(
+            target_literal=repr(normalized_source),
+            root_literal=repr(clean_root),
+        )
+        check = await self.exec_python(
+            name,
+            verify_script,
+            workspace=workspace,
+            python_bin="/usr/bin/python3",
+            timeout_seconds=15,
+            max_output_bytes=4096,
+        )
+        if check.exit_code == 3:
+            raise ValueError(
+                f"Refusing to download {normalized_source!r}: target is a symlink or not a regular file."
+            )
+        if check.exit_code == 4:
+            raise ValueError(
+                f"Refusing to download {normalized_source!r}: resolved target escapes {clean_root!r}."
+            )
+        if check.exit_code != 0:
+            raise RuntimeError(
+                f"Failed to verify sandbox file {normalized_source!r} before download "
+                f"(exit {check.exit_code}): {check.stderr or check.stdout}"
+            )
+
         resolved_local = Path(local_path).expanduser().resolve()
         resolved_local.parent.mkdir(parents=True, exist_ok=True)
         args = [

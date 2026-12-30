@@ -404,6 +404,51 @@ class TestTools:
         clean_custom = CustomEvent(type=EventType.CUSTOM, name="ok", value={"a": "safe"})
         assert f(clean_custom) is clean_custom
 
+    async def test_redact_filter_hardening_bare_str_cycles_dict_keys_and_backslash_placeholder(
+        self,
+    ):
+        from ag_ui.core import CustomEvent
+
+        # Bare str/bytes rejected for both secrets and patterns
+        with pytest.raises(TypeError, match="secrets"):
+            RedactFilter("sk-supersecret")
+        with pytest.raises(TypeError, match="secrets"):
+            RedactFilter(b"sk-supersecret")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="patterns"):
+            RedactFilter([], patterns=r"AKIA[0-9A-Z]{16}")
+        with pytest.raises(TypeError, match="patterns"):
+            RedactFilter([], patterns=b"AKIA[0-9A-Z]{16}")  # type: ignore[arg-type]
+
+        # Secret dict keys redacted without mutating original dict
+        f = RedactFilter(
+            ["SecretKey_1234"],
+            placeholder=r"\1[MASKED]",
+            patterns=[r"AKIA[0-9A-Z]{16}"],
+            include_custom_events=True,
+        )
+        orig_dict: dict[str, object] = {
+            "SecretKey_1234": "val AKIAIOSFODNN7EXAMPLE",
+            "safe": "ok",
+        }
+        ev_keys = CustomEvent(type=EventType.CUSTOM, name="keys", value=orig_dict)
+        out_keys = f(ev_keys)
+        assert out_keys is not None and out_keys is not ev_keys
+        assert out_keys.value == {r"\1[MASKED]": r"val \1[MASKED]", "safe": "ok"}
+        assert "SecretKey_1234" in orig_dict
+
+        # Cyclic dicts and lists never raise RecursionError
+        cyclic_dict: dict[str, object] = {"secret": "SecretKey_1234"}
+        cyclic_dict["self"] = cyclic_dict
+        cyclic_list: list[object] = ["AKIAIOSFODNN7EXAMPLE"]
+        cyclic_list.append(cyclic_list)
+        cyclic_dict["loop"] = cyclic_list
+
+        ev_cyclic = CustomEvent(type=EventType.CUSTOM, name="cyclic", value=cyclic_dict)
+        out_cyclic = f(ev_cyclic)
+        assert out_cyclic is not None
+        assert out_cyclic.value["secret"] == r"\1[MASKED]"
+        assert out_cyclic.value["loop"][0] == r"\1[MASKED]"
+
     async def test_redact_filter_integrated_with_runtime_for_text_and_reasoning(self):
         runtime = runtime_for(
             [

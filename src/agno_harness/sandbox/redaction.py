@@ -15,9 +15,8 @@ MIN_ENCODED_SECRET_LENGTH = 8
 MIN_HARVESTED_SECRET_LENGTH = 8
 
 _PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|[\s\S]*$)"
 )
-_PEM_TRUNCATED_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+$")
 
 _AUTH_HEADER_RE = re.compile(
     r"""(["']?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{8,})""",
@@ -39,11 +38,48 @@ _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
 )
 
+# Boundary-anchored linear-time identifier assignment matcher; secret-keyword
+# filtering is performed in Python inside ``SecretRedactor._redact_assignment``
+# to avoid quadratic regex backtracking and support suffixed keys (e.g. API_KEY_PROD).
 _SECRET_ASSIGNMENT_RE = re.compile(
-    r"""(["']?(?:[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|pwd|private[_-]?key|access[_-]?key|auth[_-]?key|client[_-]?secret))["']?\s*[:=]\s*["']?)([^\s"'`,;}\]]{8,})""",
-    re.IGNORECASE,
+    r"""(?<![A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]{3,128})\1(\s*[:=]\s*["']?)([^\s"'`,;}\]]{8,})"""
 )
 
+_SECRET_KEY_KEYWORDS: tuple[str, ...] = (
+    "api_key",
+    "api-key",
+    "apikey",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "private_key",
+    "private-key",
+    "privatekey",
+    "access_key",
+    "access-key",
+    "accesskey",
+    "auth_key",
+    "auth-key",
+    "authkey",
+)
+_NON_SECRET_KEY_SUFFIXES: tuple[str, ...] = (
+    "_count",
+    "_length",
+    "_len",
+    "_timeout",
+    "_ttl",
+    "_header",
+    "_field",
+    "_name",
+    "_path",
+    "_file",
+    "_dir",
+)
+
+_CALL_EXPR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\((?:.*\)|)$")
+_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-F]{2}")
 _NUMERIC_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 _TRIVIAL_VALUES: frozenset[str] = frozenset(
     {
@@ -127,13 +163,14 @@ _CODE_EXPR_PREFIXES: tuple[str, ...] = (
     "../",
 )
 
-_DOTENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+_DOTENV_KEY_ASSIGN_RE = re.compile(r"(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*")
 _DOUBLE_QUOTE_UNESCAPES: dict[str, str] = {
     "n": "\n",
     "r": "\r",
     "t": "\t",
     '"': '"',
     "\\": "\\",
+    "$": "$",
 }
 
 
@@ -177,7 +214,7 @@ def _is_high_entropy_secret(value: str) -> bool:
         return False
     if value.startswith(_CODE_EXPR_PREFIXES):
         return False
-    if "(" in value and ")" in value:
+    if _CALL_EXPR_RE.match(value):
         return False
     has_lower = any("a" <= ch <= "z" for ch in value)
     has_upper = any("A" <= ch <= "Z" for ch in value)
@@ -190,54 +227,97 @@ def _is_high_entropy_secret(value: str) -> bool:
     return len(value) >= 16 and entropy >= 3.0
 
 
-def _parse_dotenv_raw_value(raw: str) -> str:
-    value = raw.strip()
-    if not value:
-        return ""
-    if value[0] == "'":
-        end = value.find("'", 1)
-        if end != -1:
-            return value[1:end]
-        return value[1:]
-    if value[0] == '"':
-        chars: list[str] = []
-        idx = 1
-        while idx < len(value):
-            ch = value[idx]
-            if ch == "\\" and idx + 1 < len(value):
-                nxt = value[idx + 1]
-                chars.append(_DOUBLE_QUOTE_UNESCAPES.get(nxt, nxt))
-                idx += 2
-                continue
-            if ch == '"':
-                break
-            chars.append(ch)
-            idx += 1
-        return "".join(chars)
-
-    # Unquoted value: strip trailing inline comment preceded by whitespace
-    for idx, ch in enumerate(value):
-        if ch == "#" and idx > 0 and value[idx - 1].isspace():
-            return value[:idx].rstrip()
-    return value
+def _skip_to_next_line(content: str, pos: int) -> int:
+    newline_idx = content.find("\n", pos)
+    if newline_idx == -1:
+        return len(content)
+    return newline_idx + 1
 
 
 def parse_dotenv_entries(content: str) -> list[tuple[str, str]]:
     """Parse ``KEY=VALUE`` pairs from dotenv text without external dependencies.
 
-    Duplicate keys preserve their final value (standard dotenv semantics) while
-    keeping last-definition order deterministic.
+    Handles UTF-8 BOM, ``export`` prefixes, comments, unquoted inline comments,
+    and multiline single- or double-quoted values. Duplicate keys preserve their
+    final value (standard dotenv semantics).
     """
+    if content.startswith("\ufeff"):
+        content = content[1:]
+
     ordered: dict[str, str] = {}
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    pos = 0
+    length = len(content)
+
+    while pos < length:
+        while pos < length and content[pos] in (" ", "\t", "\r", "\n"):
+            pos += 1
+        if pos >= length:
+            break
+
+        if content[pos] == "#":
+            pos = _skip_to_next_line(content, pos)
             continue
-        match = _DOTENV_LINE_RE.match(line)
+
+        match = _DOTENV_KEY_ASSIGN_RE.match(content, pos)
         if not match:
+            pos = _skip_to_next_line(content, pos)
             continue
-        key, raw_val = match.group(1), match.group(2)
-        ordered[key] = _parse_dotenv_raw_value(raw_val)
+
+        key = match.group(1)
+        pos = match.end()
+
+        if pos >= length or content[pos] in ("\r", "\n"):
+            ordered[key] = ""
+            pos = _skip_to_next_line(content, pos)
+            continue
+
+        quote_char = content[pos]
+        if quote_char == "'":
+            pos += 1
+            start = pos
+            end = content.find("'", pos)
+            if end == -1:
+                ordered[key] = content[start:]
+                pos = length
+            else:
+                ordered[key] = content[start:end]
+                pos = _skip_to_next_line(content, end + 1)
+        elif quote_char == '"':
+            pos += 1
+            chars: list[str] = []
+            while pos < length:
+                ch = content[pos]
+                if ch == "\\" and pos + 1 < length:
+                    nxt = content[pos + 1]
+                    if nxt in _DOUBLE_QUOTE_UNESCAPES:
+                        chars.append(_DOUBLE_QUOTE_UNESCAPES[nxt])
+                    else:
+                        chars.append("\\")
+                        chars.append(nxt)
+                    pos += 2
+                    continue
+                if ch == '"':
+                    pos = _skip_to_next_line(content, pos + 1)
+                    break
+                chars.append(ch)
+                pos += 1
+            ordered[key] = "".join(chars)
+        else:
+            line_end = content.find("\n", pos)
+            if line_end == -1:
+                raw_line = content[pos:]
+                pos = length
+            else:
+                raw_line = content[pos:line_end]
+                pos = line_end + 1
+            raw_line = raw_line.rstrip("\r")
+            value = raw_line
+            for idx, ch in enumerate(raw_line):
+                if ch == "#" and idx > 0 and raw_line[idx - 1].isspace():
+                    value = raw_line[:idx]
+                    break
+            ordered[key] = value.rstrip()
+
     return list(ordered.items())
 
 
@@ -249,9 +329,12 @@ def _format_dotenv_value(value: str) -> str:
     )
     if not needs_quotes:
         return value
+    if "'" not in value and not any(ch in value for ch in ("\n", "\r", "\t")):
+        return f"'{value}'"
     escaped = (
         value.replace("\\", "\\\\")
         .replace('"', '\\"')
+        .replace("$", "\\$")
         .replace("\n", "\\n")
         .replace("\r", "\\r")
         .replace("\t", "\\t")
@@ -294,15 +377,23 @@ def _expand_secret_variants(secret: str) -> set[str]:
     raw_bytes = secret.encode("utf-8")
     b64_std = base64.b64encode(raw_bytes).decode("ascii")
     b64_url = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
-    for candidate in (
+    url_variants = (
+        quote(secret, safe=""),
+        quote(secret),
+        quote_plus(secret),
+    )
+    candidates: list[str] = [
         b64_std,
         b64_std.rstrip("="),
         b64_url,
         b64_url.rstrip("="),
-        quote(secret, safe=""),
-        quote(secret),
-        quote_plus(secret),
-    ):
+        *url_variants,
+    ]
+    for encoded in url_variants:
+        if "%" in encoded:
+            candidates.append(_PERCENT_ESCAPE_RE.sub(lambda m: m.group(0).lower(), encoded))
+
+    for candidate in candidates:
         if len(candidate) >= MIN_ENCODED_SECRET_LENGTH:
             needles.add(candidate)
     return needles
@@ -318,7 +409,8 @@ class SecretRedactor:
     2. Explicit literal secrets passed at construction or via :meth:`add_secrets`.
     3. Auto-harvested non-trivial values from synced ``.env*`` files.
     4. Base64 (standard + urlsafe, padded + stripped-padding) and URL-encoded
-       (``quote`` + ``quote_plus``) variants of known secrets of length >= 8.
+       (``quote`` + ``quote_plus``, uppercase and lowercase ``%xx``) variants of
+       known secrets of length >= 8.
     """
 
     def __init__(
@@ -373,9 +465,14 @@ class SecretRedactor:
         self._needles = tuple(sorted(needles, key=len, reverse=True))
 
     def _redact_assignment(self, match: re.Match[str]) -> str:
-        prefix, val = match.group(1), match.group(2)
+        quote_ch, key, sep, val = match.group(1), match.group(2), match.group(3), match.group(4)
+        key_lower = key.lower()
+        if not any(kw in key_lower for kw in _SECRET_KEY_KEYWORDS):
+            return match.group(0)
+        if key_lower.replace("-", "_").endswith(_NON_SECRET_KEY_SUFFIXES):
+            return match.group(0)
         if _is_high_entropy_secret(val):
-            return f"{prefix}{self.placeholder}"
+            return f"{quote_ch}{key}{quote_ch}{sep}{self.placeholder}"
         return match.group(0)
 
     def redact(self, text: str) -> str:
@@ -383,18 +480,18 @@ class SecretRedactor:
         if not text:
             return text
 
-        out = _PEM_PRIVATE_KEY_RE.sub(self.placeholder, text)
-        out = _PEM_TRUNCATED_KEY_RE.sub(self.placeholder, out)
+        placeholder = self.placeholder
+        out = _PEM_PRIVATE_KEY_RE.sub(lambda _m: placeholder, text)
 
         for needle in self._needles:
             if needle in out:
-                out = out.replace(needle, self.placeholder)
+                out = out.replace(needle, placeholder)
 
-        out = _AUTH_HEADER_RE.sub(rf"\g<1>{self.placeholder}", out)
-        out = _STANDALONE_BEARER_RE.sub(rf"\g<1>{self.placeholder}", out)
+        out = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{placeholder}", out)
+        out = _STANDALONE_BEARER_RE.sub(lambda m: f"{m.group(1)}{placeholder}", out)
 
         for pattern in _TOKEN_PATTERNS:
-            out = pattern.sub(self.placeholder, out)
+            out = pattern.sub(lambda _m: placeholder, out)
 
         out = _SECRET_ASSIGNMENT_RE.sub(self._redact_assignment, out)
         return out

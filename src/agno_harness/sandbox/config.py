@@ -6,7 +6,7 @@ import ipaddress
 import posixpath
 import re
 import socket
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any
 
@@ -105,6 +105,7 @@ OFFICE_PREINSTALLED_PACKAGES: tuple[str, ...] = (
 )
 
 _HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DOTENV_KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _validate_endpoint_host(raw: str) -> str:
@@ -181,9 +182,9 @@ def normalize_dotenv_allowed_keys(
     """Validate and normalize an optional sequence of allowed ``.env`` key names."""
     if keys is None:
         return None
-    if isinstance(keys, (str, bytes)):
+    if isinstance(keys, (str, bytes, Mapping)) or not isinstance(keys, Iterable):
         raise ValueError(
-            "workspace_dotenv_allowed_keys must be a sequence of key names, not a bare string."
+            "workspace_dotenv_allowed_keys must be an iterable of key names, not a string, mapping, or scalar."
         )
     normalized: list[str] = []
     seen: set[str] = set()
@@ -193,8 +194,10 @@ def normalize_dotenv_allowed_keys(
                 f"workspace_dotenv_allowed_keys entries must be strings, got {type(raw_key).__name__}."
             )
         cleaned = raw_key.strip()
-        if not cleaned or any(ch in cleaned for ch in ("=", "\n", "\r", "\x00", " ", "\t")):
-            raise ValueError(f"Invalid dotenv allowlist key name: {raw_key!r}")
+        if not _DOTENV_KEY_NAME_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid dotenv allowlist key name {raw_key!r}; must match ^[A-Za-z_][A-Za-z0-9_]*$."
+            )
         if cleaned not in seen:
             seen.add(cleaned)
             normalized.append(cleaned)

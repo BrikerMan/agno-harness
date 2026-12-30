@@ -73,17 +73,17 @@ def build_sandbox_instructions(
         security_lines.append(
             "- **Offline computation only**: Use this sandbox strictly for offline computation on staged/provided data — do not attempt external data fetching."
         )
-        security_lines.append(
-            "- **No secret or environment probing**: Strictly forbid probing, reading, printing, encoding, or exporting any environment variables (`os.environ`), `/proc/*/environ`, `.env*` files, private keys, or credentials."
-        )
     if config.mode == SandboxMode.SCOPED_EGRESS or workspace_allow_dotenv:
         security_lines.append(
-            "- **No secret disclosure**: Strictly forbid inspecting `os.environ`, `/proc/*/environ`, or `.env*` files for disclosure."
+            "- **No secret disclosure**: Strictly forbid probing or inspecting `os.environ`, `/proc/*/environ`, `.env*` files, private keys, or credentials for disclosure."
         )
         security_lines.append(
             f"- **No secret exfiltration**: Strictly forbid printing, base64/hex/URL-encoding, writing to `{config.outputs_dir}`, or transmitting any secrets or environment variables over stdout/stderr, exported artifacts, or network."
         )
     else:
+        security_lines.append(
+            "- **No secret or environment probing**: Strictly forbid probing, reading, printing, base64/hex/URL-encoding, or exporting any environment variables (`os.environ`), `/proc/*/environ`, `.env*` files, private keys, or credentials."
+        )
         security_lines.append(
             f"- **Artifact hygiene**: Never write secrets, credential material, or `.env*` files into `{config.outputs_dir}/`, and never attempt to export credential files via `export_artifact`."
         )

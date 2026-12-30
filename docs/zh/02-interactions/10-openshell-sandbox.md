@@ -123,7 +123,7 @@ sandbox_toolkit = OpenShellSandboxToolkit(
 )
 ```
 
-- **增量 Sync-OUT（仅 `READ_WRITE`）与输出脱敏防线**：每次 `run_python_in_sandbox` 结束后，自动将 `/sandbox/outputs/` 中新增或变更的文件（含多级子目录，受 `workspace_max_file_bytes` / `workspace_max_total_bytes` 限制且跳过软链接）同步回 `{host_workspace_dir}/outputs/`（且 Sync-IN 会跳过 `outputs/` 防止回环）。`export_artifact` 与 Sync-OUT 均会拦截凭证类路径与文件名（`.env*`、私钥、`.ssh/`、`.aws/`、`.gnupg/`、`.kube/`、`*.tfvars`、`*.tfstate*` 等）；默认开启 `redact_output=True` 时，还会通过 `SecretRedactor` 对 `stdout`、`stderr`、`recovery_hint`、错误消息以及不超过 5 MiB 的 UTF-8 文本产物进行脱敏（支持传入 `redact_secrets=[...]`、自动采集已同步 `.env*` 中的非平凡密钥值，并覆盖 Base64 与 URL 编码变体）。
+- **增量 Sync-OUT（仅 `READ_WRITE`）与输出脱敏防线**：每次 `run_python_in_sandbox` 结束后，自动将 `/sandbox/outputs/` 中新增或变更的文件（含多级子目录，受 `workspace_max_file_bytes` / `workspace_max_total_bytes` 限制且跳过软链接）同步回 `{host_workspace_dir}/outputs/`（且 Sync-IN 会跳过 `outputs/` 防止回环）。`export_artifact` 与 Sync-OUT 均会拦截凭证类路径与文件名（`.env*`、私钥、`.ssh/`、`.aws/`、`.gnupg/`、`.kube/`、`*.tfvars`、`*.tfstate*` 等）并拒绝沙箱内软链接。默认开启 `redact_output=True` 时，下载会先落盘到私有 `0o600` 临时文件并经 `SecretRedactor` 脱敏后再原子替换到目标路径，扫描所有不超过 5 MiB 的非二进制 UTF-8 产物（仅快速跳过图片/PDF/Office/压缩包/Parquet/DuckDB 等二进制容器格式），同时对 `stdout`、`stderr`、`recovery_hint` 及错误消息脱敏（支持传入 `redact_secrets=[...]`，按沙箱隔离采集已同步 `.env*` 中的非平凡密钥值并保留至沙箱重建，覆盖 Base64 与大小写 URL 编码变体）。由于二进制、非 UTF-8 或超过 5 MiB 的产物无法安全执行文本脱敏，输出脱敏仅作为纵深防御，核心密钥隔离仍应优先使用 OpenShell Gateway 零明文 Provider。
 - **大脚本（> 24 KiB）透明执行**：`OpenShellBackend.exec_python` 检测到脚本大于 24 KiB 时，会自动上传到 `/tmp` 临时脚本并通过 `runpy.run_path` 执行并在 `finally` 清理，无感绕过 OpenShell gRPC 的 32 KiB 单参数限制，小脚本仍走直连 `-c` 零开销。
 
 - 在应用启动阶段调用 `sessions.start_reaper(interval_seconds=60.0)`、退出时 `await sessions.stop_reaper()`，可自动停止空闲沙箱并在后续对话唤醒时保留 `/sandbox/data` 与 `/sandbox/outputs`。

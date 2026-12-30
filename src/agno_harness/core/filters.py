@@ -93,6 +93,11 @@ class RedactFilter(_ToolNameTracker):
     ``include_text_events``, ``include_reasoning_events``, and/or
     ``include_custom_events`` to cover additional AG-UI event types.
 
+    Note: ``include_text_events`` and ``include_reasoning_events`` operate per
+    streamed delta chunk, so they cannot catch secrets split across chunk
+    boundaries and do not replace pre-LLM redaction (such as toolkit-layer
+    ``SecretRedactor``).
+
     Empty and very short literal values are ignored so a stray ``""`` cannot
     blank the stream.
     """
@@ -109,6 +114,12 @@ class RedactFilter(_ToolNameTracker):
         include_custom_events: bool = False,
     ) -> None:
         super().__init__()
+        if isinstance(secrets, (str, bytes)):
+            raise TypeError("secrets must be an iterable of strings, not a bare str or bytes.")
+        if isinstance(patterns, (str, bytes)):
+            raise TypeError(
+                "patterns must be an iterable of regex patterns, not a bare str or bytes."
+            )
         self.secrets = sorted(
             (s for s in (secrets or ()) if s and len(s) >= self._MIN_SECRET_LEN),
             key=len,
@@ -124,44 +135,54 @@ class RedactFilter(_ToolNameTracker):
 
     def _redact_str(self, text: str) -> str:
         redacted = text
+        placeholder = self.placeholder
         for secret in self.secrets:
-            redacted = redacted.replace(secret, self.placeholder)
+            redacted = redacted.replace(secret, placeholder)
         for pattern in self.patterns:
-            redacted = pattern.sub(self.placeholder, redacted)
+            redacted = pattern.sub(lambda _m: placeholder, redacted)
         return redacted
 
-    def _redact_value(self, obj: Any) -> tuple[Any, bool]:
+    def _redact_value(self, obj: Any, _seen: set[int] | None = None) -> tuple[Any, bool]:
         if isinstance(obj, str):
             redacted = self._redact_str(obj)
             return redacted, redacted != obj
-        if isinstance(obj, dict):
-            changed = False
-            new_dict: dict[Any, Any] = {}
-            for k, v in obj.items():
-                new_v, v_changed = self._redact_value(v)
-                if v_changed:
-                    changed = True
-                new_dict[k] = new_v
-            return (new_dict, True) if changed else (obj, False)
-        if isinstance(obj, list):
-            changed = False
-            new_list: list[Any] = []
-            for item in obj:
-                new_item, item_changed = self._redact_value(item)
-                if item_changed:
-                    changed = True
-                new_list.append(new_item)
-            return (new_list, True) if changed else (obj, False)
-        if isinstance(obj, tuple):
+        if not isinstance(obj, (dict, list, tuple)):
+            return obj, False
+        seen = set() if _seen is None else _seen
+        obj_id = id(obj)
+        if obj_id in seen:
+            return obj, False
+        seen.add(obj_id)
+        try:
+            if isinstance(obj, dict):
+                changed = False
+                new_dict: dict[Any, Any] = {}
+                for k, v in obj.items():
+                    new_k, k_changed = self._redact_value(k, seen)
+                    new_v, v_changed = self._redact_value(v, seen)
+                    if k_changed or v_changed:
+                        changed = True
+                    new_dict[new_k] = new_v
+                return (new_dict, True) if changed else (obj, False)
+            if isinstance(obj, list):
+                changed = False
+                new_list: list[Any] = []
+                for item in obj:
+                    new_item, item_changed = self._redact_value(item, seen)
+                    if item_changed:
+                        changed = True
+                    new_list.append(new_item)
+                return (new_list, True) if changed else (obj, False)
             changed = False
             new_items: list[Any] = []
             for item in obj:
-                new_item, item_changed = self._redact_value(item)
+                new_item, item_changed = self._redact_value(item, seen)
                 if item_changed:
                     changed = True
                 new_items.append(new_item)
             return (tuple(new_items), True) if changed else (obj, False)
-        return obj, False
+        finally:
+            seen.discard(obj_id)
 
     def __call__(self, event: BaseEvent) -> BaseEvent | None:
         if not self.secrets and not self.patterns:

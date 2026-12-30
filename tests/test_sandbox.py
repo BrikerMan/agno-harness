@@ -6,7 +6,9 @@ import asyncio
 import base64
 import json
 import logging
+import stat
 import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +78,7 @@ class FakeSandboxBackend:
     def __init__(self) -> None:
         self.states: dict[str, SandboxState] = {}
         self.files: dict[str, dict[str, bytes]] = {}
+        self.symlinks: dict[str, dict[str, str]] = {}
         self.egress_added: list[tuple[str, str, int, str, tuple[str, ...]]] = []
         self.calls: list[tuple[str, Any]] = []
         self.create_delay: float = 0.0
@@ -1722,9 +1725,12 @@ class TestSandboxSecurityHardening:
             elapsed_seconds=0.1,
         )
         res2 = json.loads(await tk.run_python_in_sandbox("print(2)", purpose="resync redact"))
+        sb_name = mgr.sandbox_name()
         assert harvested_v2 not in res2["stdout"]
-        assert harvested_v2 in tk.redactor.known_secrets
-        assert harvested_v1 not in tk.redactor.known_secrets
+        assert harvested_v2 in tk.redactor_for(sb_name).known_secrets
+        assert harvested_v1 not in tk.redactor_for(sb_name).known_secrets
+        # Base explicit-only redactor never merges per-sandbox harvested secrets
+        assert harvested_v2 not in tk.redactor.known_secrets
 
         # Caught exception is redacted BEFORE returning JSON and emitting EVENT_SANDBOX_EXEC_FINISHED
         channel = SideChannel()
@@ -1858,9 +1864,10 @@ class TestSandboxSecurityHardening:
         updated_env = backend.files[sb_name]["/sandbox/workspace/.env"].decode("utf-8")
         assert "ALLOWED_B=UpdatedAllowlisted_42" in updated_env
         assert "FORBIDDEN_KEY" not in updated_env
-        assert "UpdatedAllowlisted_42" in tk.redactor.known_secrets
-        assert "SecretAllowlisted_99" not in tk.redactor.known_secrets
-        assert "DifferentMasterKey_888" not in tk.redactor.known_secrets
+        assert "UpdatedAllowlisted_42" in tk.redactor_for(sb_name).known_secrets
+        assert "SecretAllowlisted_99" not in tk.redactor_for(sb_name).known_secrets
+        assert "DifferentMasterKey_888" not in tk.redactor_for(sb_name).known_secrets
+        assert "UpdatedAllowlisted_42" not in tk.redactor.known_secrets
 
     async def test_p12_export_and_sync_out_secret_guard(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1957,3 +1964,361 @@ class TestSandboxSecurityHardening:
             b"\x89PNG\r\n\x1a\nExportSecret_9999\x00binary"
         )
         assert (out_dir / "latin1.txt").read_bytes() == b"\xff\xfeExportSecret_9999"
+
+    def test_review_p01_p13_p22_p24_redos_suffixed_keys_parens_placeholder_and_lower_pct(
+        self,
+    ) -> None:
+        redactor = SecretRedactor(secrets=["MySecret+/=9876"])
+
+        # P0-1: linear-time behavior on adversarial inputs (well under 0.5s each)
+        t0 = time.monotonic()
+        assert redactor.redact("a" * 200_000) == "a" * 200_000
+        assert time.monotonic() - t0 < 0.5
+
+        t1 = time.monotonic()
+        pem_spam = "-----BEGIN PRIVATE KEY-----\n" * 5_000
+        assert redactor.redact(pem_spam) == "[REDACTED]"
+        assert time.monotonic() - t1 < 0.5
+
+        # P1-3: suffixed keys redacted, non-secret suffixes & function calls preserved,
+        # passwords with parentheses still redacted
+        sample = (
+            "API_KEY_PROD=ProdKey987654321\n"
+            "OPENAI_API_KEY_2=KeyTwo9876543210\n"
+            "DB_PASSWORD_PRIMARY=DbPass!Primary99\n"
+            "ACCESS_TOKEN_V2=TokV2_9876543210\n"
+            "API_KEY=S3cr3t(Pass)9988\n"
+            "api_key_name=my_key_identifier\n"
+            "token_count=99887766\n"
+            "secret_path=/sandbox/data/items.csv\n"
+            "token=get_token('prod_name')\n"
+        )
+        out = redactor.redact(sample)
+        for leaked in (
+            "ProdKey987654321",
+            "KeyTwo9876543210",
+            "DbPass!Primary99",
+            "TokV2_9876543210",
+            "S3cr3t(Pass)9988",
+        ):
+            assert leaked not in out, f"{leaked!r} leaked in {out!r}"
+        assert "API_KEY_PROD=[REDACTED]" in out
+        assert "OPENAI_API_KEY_2=[REDACTED]" in out
+        assert "DB_PASSWORD_PRIMARY=[REDACTED]" in out
+        assert "ACCESS_TOKEN_V2=[REDACTED]" in out
+        assert "API_KEY=[REDACTED]" in out
+        assert "api_key_name=my_key_identifier" in out
+        assert "token_count=99887766" in out
+        assert "secret_path=/sandbox/data/items.csv" in out
+        assert "token=get_token('prod_name')" in out
+
+        # P2-2: custom placeholder with regex backreference syntax must not raise re.error
+        bs_redactor = SecretRedactor(
+            secrets=["ExplicitBackslashSecret"],
+            placeholder=r"\1[REDACTED]",
+        )
+        bs_text = (
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.a.b\n"
+            "AKIAIOSFODNN7EXAMPLE\n"
+            "DB_PASSWORD=S3cr3t!Pass9988\n"
+            "ExplicitBackslashSecret\n"
+        )
+        bs_out = bs_redactor.redact(bs_text)
+        assert "AKIAIOSFODNN7EXAMPLE" not in bs_out
+        assert "S3cr3t!Pass9988" not in bs_out
+        assert r"\1[REDACTED]" in bs_out
+
+        # P2-4: lowercase %xx URL-encoded variant is also redacted
+        lower_pct = (
+            quote("MySecret+/=9876", safe="")
+            .replace("%2B", "%2b")
+            .replace("%2F", "%2f")
+            .replace("%3D", "%3d")
+        )
+        assert "%2f" in lower_pct
+        assert redactor.redact(f"q={lower_pct}") == "q=[REDACTED]"
+
+    async def test_review_p02_p11_broad_text_deliverables_and_atomic_download(
+        self, tmp_path: Path
+    ) -> None:
+        ws = tmp_path / "ws_broad"
+        ws.mkdir()
+        artifacts = tmp_path / "artifacts"
+
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            artifact_root_dir=artifacts,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_WRITE,
+            redact_secrets=["DeliverableSecret_77"],
+        )
+
+        sb_name = await mgr.ensure_ready()
+        backend.files[sb_name]["/sandbox/outputs/events.jsonl"] = b'{"k": "DeliverableSecret_77"}\n'
+        backend.files[sb_name]["/sandbox/outputs/script.py"] = b'SECRET = "DeliverableSecret_77"\n'
+        backend.files[sb_name]["/sandbox/outputs/summary"] = (
+            b"plain extensionless DeliverableSecret_77\n"
+        )
+        backend.files[sb_name]["/sandbox/outputs/data.parquet"] = b"PAR1DeliverableSecret_77"
+
+        # Verify temp file permissions (0o600) during atomic download
+        seen_modes: list[int] = []
+        orig_redact = tk._redact_file_if_text
+
+        def _spy_redact(local_path: Path, **kwargs: Any) -> bool:
+            seen_modes.append(stat.S_IMODE(local_path.stat().st_mode))
+            return orig_redact(local_path, **kwargs)
+
+        with patch.object(tk, "_redact_file_if_text", side_effect=_spy_redact):
+            for fname in ("events.jsonl", "script.py", "summary", "data.parquet"):
+                res = json.loads(await tk.export_artifact(f"/sandbox/outputs/{fname}"))
+                assert res["status"] == "success"
+
+        assert seen_modes and all(m == 0o600 for m in seen_modes)
+        assert "DeliverableSecret_77" not in (artifacts / "events.jsonl").read_text("utf-8")
+        assert "DeliverableSecret_77" not in (artifacts / "script.py").read_text("utf-8")
+        assert "DeliverableSecret_77" not in (artifacts / "summary").read_text("utf-8")
+        # Binary container fast-skipped untouched
+        assert (artifacts / "data.parquet").read_bytes() == b"PAR1DeliverableSecret_77"
+
+        # Same broad scanning in _sync_workspace_out
+        await tk.run_python_in_sandbox("print(1)", purpose="broad sync-out")
+        out_dir = ws / "outputs"
+        assert "DeliverableSecret_77" not in (out_dir / "events.jsonl").read_text("utf-8")
+        assert "DeliverableSecret_77" not in (out_dir / "script.py").read_text("utf-8")
+        assert "DeliverableSecret_77" not in (out_dir / "summary").read_text("utf-8")
+        assert (out_dir / "data.parquet").read_bytes() == b"PAR1DeliverableSecret_77"
+
+        # P1-1: If redaction raises, local_target is NOT created with raw secrets and no temp files remain
+        atomic_artifacts = tmp_path / "atomic_fail"
+        tk_fail = OpenShellSandboxToolkit(
+            mgr,
+            artifact_root_dir=atomic_artifacts,
+            redact_secrets=["DeliverableSecret_77"],
+        )
+        with (
+            patch.object(tk_fail, "_redact_file_if_text", side_effect=RuntimeError("redact boom")),
+            pytest.raises(RuntimeError, match="redact boom"),
+        ):
+            await tk_fail.export_artifact("/sandbox/outputs/summary")
+        assert not (atomic_artifacts / "summary").exists()
+        assert list(atomic_artifacts.glob(".ah_dl_*")) == []
+
+    async def test_review_p12_symlink_protection_in_export_and_backend(
+        self, tmp_path: Path
+    ) -> None:
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        artifacts = tmp_path / "sym_artifacts"
+        tk = OpenShellSandboxToolkit(mgr, artifact_root_dir=artifacts)
+
+        sb_name = await mgr.ensure_ready()
+        # Simulate a symlink inside /sandbox/outputs (not returned as a regular file by list_files)
+        backend.symlinks.setdefault(sb_name, {})["/sandbox/outputs/summary.out"] = (
+            "/sandbox/workspace/.env"
+        )
+        res = json.loads(await tk.export_artifact("/sandbox/outputs/summary.out"))
+        assert res["status"] == "error"
+        assert "symlink" in res["error"].lower() or "regular file" in res["error"].lower()
+        assert not (artifacts / "summary.out").exists()
+        assert not any(c[0] == "download_file" for c in backend.calls)
+
+        # Direct OpenShellBackend.download_file refuses symlinks (exit 3) and root escapes (exit 4)
+        real_backend = OpenShellBackend()
+        cli_mock = AsyncMock(return_value=(0, "", ""))
+        with (
+            patch.object(
+                real_backend,
+                "exec_python",
+                AsyncMock(
+                    return_value=ExecResult(
+                        exit_code=3, stdout="", stderr="not_regular_file", elapsed_seconds=0.01
+                    )
+                ),
+            ),
+            patch("agno_harness.sandbox.openshell_backend._run_cli", cli_mock),
+            pytest.raises(ValueError, match="symlink"),
+        ):
+            await real_backend.download_file(
+                "sb-0123456789ab",
+                "/sandbox/outputs/summary.out",
+                tmp_path / "out.txt",
+                workspace="default",
+            )
+        assert cli_mock.await_count == 0
+
+        with (
+            patch.object(
+                real_backend,
+                "exec_python",
+                AsyncMock(
+                    return_value=ExecResult(
+                        exit_code=4,
+                        stdout="",
+                        stderr="escapes_allowed_root",
+                        elapsed_seconds=0.01,
+                    )
+                ),
+            ),
+            patch("agno_harness.sandbox.openshell_backend._run_cli", cli_mock),
+            pytest.raises(ValueError, match="escapes"),
+        ):
+            await real_backend.download_file(
+                "sb-0123456789ab",
+                "/sandbox/outputs/linkdir/file.txt",
+                tmp_path / "out2.txt",
+                workspace="default",
+            )
+        assert cli_mock.await_count == 0
+
+    async def test_review_p14_p16_per_sandbox_redactors_and_retain_after_host_delete(
+        self, tmp_path: Path
+    ) -> None:
+        ws_root = tmp_path / "multi_ws"
+        ws_alice = ws_root / "alice" / "tA"
+        ws_bob = ws_root / "bob" / "tB"
+        ws_alice.mkdir(parents=True)
+        ws_bob.mkdir(parents=True)
+        (ws_alice / ".env").write_text("USER_SECRET=AliceOnlySecret_9999\n", encoding="utf-8")
+        (ws_bob / ".env").write_text("USER_SECRET=BobOnlySecret_8888\n", encoding="utf-8")
+
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=str(ws_root / "{user_id}" / "{thread_id}"),
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+            workspace_allow_dotenv=True,
+        )
+
+        scope_alice = make_run_scope(thread_id="tA", run_id="rA", user_id="alice")
+        scope_bob = make_run_scope(thread_id="tB", run_id="rB", user_id="bob")
+
+        # Sync both users' workspaces
+        with bind_scope(scope_alice):
+            backend.next_exec_result = ExecResult(
+                exit_code=0,
+                stdout="a=AliceOnlySecret_9999 b=BobOnlySecret_8888",
+                stderr="",
+                elapsed_seconds=0.1,
+            )
+            res_a = json.loads(await tk.run_python_in_sandbox("print(1)", purpose="alice turn 1"))
+
+        with bind_scope(scope_bob):
+            backend.next_exec_result = ExecResult(
+                exit_code=0,
+                stdout="a=AliceOnlySecret_9999 b=BobOnlySecret_8888",
+                stderr="",
+                elapsed_seconds=0.1,
+            )
+            res_b = json.loads(await tk.run_python_in_sandbox("print(1)", purpose="bob turn 1"))
+
+        # P1-4: Strict per-sandbox isolation (no cross-session secret merging)
+        assert "AliceOnlySecret_9999" not in res_a["stdout"]
+        assert "BobOnlySecret_8888" in res_a["stdout"]
+        assert "BobOnlySecret_8888" not in res_b["stdout"]
+        assert "AliceOnlySecret_9999" in res_b["stdout"]
+        assert tk.redactor.known_secrets == frozenset()
+
+        # P1-6: Deleting host .env before Turn 2 STILL redacts Alice's previously synced secret
+        (ws_alice / ".env").unlink()
+        with bind_scope(scope_alice):
+            backend.next_exec_result = ExecResult(
+                exit_code=0,
+                stdout="still_in_sandbox=AliceOnlySecret_9999",
+                stderr="",
+                elapsed_seconds=0.1,
+            )
+            res_a2 = json.loads(
+                await tk.run_python_in_sandbox("print(2)", purpose="alice after host delete")
+            )
+        assert "AliceOnlySecret_9999" not in res_a2["stdout"]
+
+        # Once Alice's sandbox is cleaned up / recreated (generation bump), stale secret is cleared
+        sb_alice = mgr.sandbox_name(user_id="alice", thread_id="tA")
+        await mgr.cleanup(sb_alice)
+        with bind_scope(scope_alice):
+            backend.next_exec_result = ExecResult(
+                exit_code=0,
+                stdout="fresh_sandbox=AliceOnlySecret_9999",
+                stderr="",
+                elapsed_seconds=0.1,
+            )
+            res_a3 = json.loads(
+                await tk.run_python_in_sandbox("print(3)", purpose="alice after recreate")
+            )
+        assert "AliceOnlySecret_9999" in res_a3["stdout"]
+
+    def test_review_p15_p21_p25_dotenv_edge_cases_config_validation_and_dedup_prompt(
+        self,
+    ) -> None:
+        import io
+
+        from dotenv import dotenv_values
+
+        from agno_harness.sandbox.redaction import filter_dotenv_content, parse_dotenv_entries
+
+        # P1-5: UTF-8 BOM on first line, multiline quoted values, and $ escaping
+        bom_dotenv = (
+            "\ufeffFIRST_BOM_KEY=BomSecret_12345\n"
+            'NON_ALLOWED="line1\n'
+            "ALLOWED_KEY=injected_must_not_leak\n"
+            'line3"\n'
+            "SINGLE_MULTI='alpha\n"
+            "ALLOWED_KEY=single_injected\n"
+            "omega'\n"
+            'ALLOWED_MULTI="multi_line_1\nmulti_line_2"\n'
+            "DOLLAR_SIMPLE=p$ssword_123\n"
+            "DOLLAR_QUOTE=p$ss'word_456\n"
+        )
+        entries = dict(parse_dotenv_entries(bom_dotenv))
+        assert entries["FIRST_BOM_KEY"] == "BomSecret_12345"
+        assert "ALLOWED_KEY" not in entries
+        assert entries["ALLOWED_MULTI"] == "multi_line_1\nmulti_line_2"
+        assert entries["DOLLAR_SIMPLE"] == "p$ssword_123"
+        assert entries["DOLLAR_QUOTE"] == "p$ss'word_456"
+
+        rendered, kept = filter_dotenv_content(
+            bom_dotenv,
+            ["FIRST_BOM_KEY", "ALLOWED_KEY", "ALLOWED_MULTI", "DOLLAR_SIMPLE", "DOLLAR_QUOTE"],
+        )
+        assert "injected_must_not_leak" not in rendered
+        assert "single_injected" not in rendered
+        assert "DOLLAR_SIMPLE='p$ssword_123'" in rendered
+        assert r'DOLLAR_QUOTE="p\$ss' in rendered
+        assert [k for k, _ in kept] == [
+            "FIRST_BOM_KEY",
+            "ALLOWED_MULTI",
+            "DOLLAR_SIMPLE",
+            "DOLLAR_QUOTE",
+        ]
+        # Round-trip cleanly through both our parser and python-dotenv without $ interpolation
+        reparsed = dict(parse_dotenv_entries(rendered))
+        assert reparsed == dict(kept)
+        py_dotenv = dotenv_values(stream=io.StringIO(rendered))
+        assert py_dotenv["FIRST_BOM_KEY"] == "BomSecret_12345"
+        assert py_dotenv["DOLLAR_SIMPLE"] == "p$ssword_123"
+        assert py_dotenv["ALLOWED_MULTI"] == "multi_line_1\nmulti_line_2"
+
+        # P2-1: normalize_dotenv_allowed_keys rejects mappings, scalars, and invalid identifiers
+        for bad_allowlist in (
+            {"FOO": "bar"},
+            12345,
+            ["123_INVALID"],
+            ["FOO-BAR"],
+            ["FOO.BAR"],
+            [""],
+        ):
+            with pytest.raises(ValidationError):
+                SandboxConfig(workspace_dotenv_allowed_keys=bad_allowlist)  # type: ignore[arg-type]
+
+        # P2-5: deduplicated Security & Secret Handling bullets when COMPUTE_ONLY + dotenv=True
+        dedup_prompt = build_sandbox_instructions(
+            SandboxConfig(mode=SandboxMode.COMPUTE_ONLY),
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+            workspace_allow_dotenv=True,
+        )
+        assert dedup_prompt.count("/proc/*/environ") == 1
