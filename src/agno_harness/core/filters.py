@@ -14,6 +14,7 @@ that targets a tool by name has to learn the id-to-name mapping as it goes.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -85,36 +86,111 @@ class TransformResultFilter(_ToolNameTracker):
 
 
 class RedactFilter(_ToolNameTracker):
-    """Replace occurrences of secret strings in tool args and results.
+    """Replace occurrences of secret strings and optional regex patterns in events.
 
-    Pass the values themselves (API keys, tokens, internal URLs). Empty and
-    very short values are ignored so a stray ``""`` cannot blank the stream.
+    By default redacts ``TOOL_CALL_ARGS`` and ``TOOL_CALL_RESULT`` events using
+    literal ``secrets``. Pass ``patterns`` for regex matching and opt in to
+    ``include_text_events``, ``include_reasoning_events``, and/or
+    ``include_custom_events`` to cover additional AG-UI event types.
+
+    Empty and very short literal values are ignored so a stray ``""`` cannot
+    blank the stream.
     """
 
     _MIN_SECRET_LEN = 4
 
-    def __init__(self, secrets: Iterable[str], placeholder: str = "[redacted]") -> None:
+    def __init__(
+        self,
+        secrets: Iterable[str] = (),
+        placeholder: str = "[redacted]",
+        patterns: Iterable[str | re.Pattern[str]] = (),
+        include_text_events: bool = False,
+        include_reasoning_events: bool = False,
+        include_custom_events: bool = False,
+    ) -> None:
         super().__init__()
-        self.secrets = [s for s in secrets if s and len(s) >= self._MIN_SECRET_LEN]
+        self.secrets = sorted(
+            (s for s in (secrets or ()) if s and len(s) >= self._MIN_SECRET_LEN),
+            key=len,
+            reverse=True,
+        )
         self.placeholder = placeholder
+        self.patterns: list[re.Pattern[str]] = [
+            p if isinstance(p, re.Pattern) else re.compile(p) for p in (patterns or ())
+        ]
+        self.include_text_events = bool(include_text_events)
+        self.include_reasoning_events = bool(include_reasoning_events)
+        self.include_custom_events = bool(include_custom_events)
+
+    def _redact_str(self, text: str) -> str:
+        redacted = text
+        for secret in self.secrets:
+            redacted = redacted.replace(secret, self.placeholder)
+        for pattern in self.patterns:
+            redacted = pattern.sub(self.placeholder, redacted)
+        return redacted
+
+    def _redact_value(self, obj: Any) -> tuple[Any, bool]:
+        if isinstance(obj, str):
+            redacted = self._redact_str(obj)
+            return redacted, redacted != obj
+        if isinstance(obj, dict):
+            changed = False
+            new_dict: dict[Any, Any] = {}
+            for k, v in obj.items():
+                new_v, v_changed = self._redact_value(v)
+                if v_changed:
+                    changed = True
+                new_dict[k] = new_v
+            return (new_dict, True) if changed else (obj, False)
+        if isinstance(obj, list):
+            changed = False
+            new_list: list[Any] = []
+            for item in obj:
+                new_item, item_changed = self._redact_value(item)
+                if item_changed:
+                    changed = True
+                new_list.append(new_item)
+            return (new_list, True) if changed else (obj, False)
+        if isinstance(obj, tuple):
+            changed = False
+            new_items: list[Any] = []
+            for item in obj:
+                new_item, item_changed = self._redact_value(item)
+                if item_changed:
+                    changed = True
+                new_items.append(new_item)
+            return (tuple(new_items), True) if changed else (obj, False)
+        return obj, False
 
     def __call__(self, event: BaseEvent) -> BaseEvent | None:
-        if not self.secrets:
+        if not self.secrets and not self.patterns:
             return event
         etype = getattr(event, "type", None)
-        field = (
-            "delta"
-            if etype is EventType.TOOL_CALL_ARGS
-            else "content"
-            if etype is EventType.TOOL_CALL_RESULT
-            else None
-        )
+
+        if etype is EventType.CUSTOM:
+            if not self.include_custom_events:
+                return event
+            value = getattr(event, "value", None)
+            redacted_value, changed = self._redact_value(value)
+            if not changed:
+                return event
+            return event.model_copy(update={"value": redacted_value})
+
+        field: str | None = None
+        if (
+            etype is EventType.TOOL_CALL_ARGS
+            or (etype is EventType.TEXT_MESSAGE_CONTENT and self.include_text_events)
+            or (etype is EventType.REASONING_MESSAGE_CONTENT and self.include_reasoning_events)
+        ):
+            field = "delta"
+        elif etype is EventType.TOOL_CALL_RESULT:
+            field = "content"
+
         if field is None:
             return event
         value = getattr(event, field, "") or ""
-        redacted = value
-        for secret in self.secrets:
-            redacted = redacted.replace(secret, self.placeholder)
+        redacted = self._redact_str(value)
         if redacted == value:
             return event
         return event.model_copy(update={field: redacted})

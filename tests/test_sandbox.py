@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import logging
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
+from urllib.parse import quote, quote_plus
 
 import pytest
 import yaml
@@ -53,6 +56,7 @@ from agno_harness.sandbox import (
     SandboxProgressEvent,
     SandboxSessionManager,
     SandboxState,
+    SecretRedactor,
     WorkspaceSyncMode,
     build_sandbox_instructions,
     detect_recovery_hint,
@@ -593,7 +597,7 @@ class TestSandboxSessionManager:
 
 
 class TestToolkitAndBridgeModule:
-    async def test_run_python_emits_progress_and_returns_hints(self) -> None:
+    async def test_run_python_in_sandbox_emits_progress_and_returns_hints(self) -> None:
         backend = FakeSandboxBackend()
         backend.emit_heartbeats = [(12.0, "running (12s elapsed)")]
         backend.next_exec_result = ExecResult(
@@ -607,19 +611,21 @@ class TestToolkitAndBridgeModule:
         mgr = SandboxSessionManager(SandboxConfig(), backend)
         toolkit = OpenShellSandboxToolkit(mgr)
 
-        # Strictly minimal LLM tool surface: only run_python and export_artifact
+        # Strictly minimal LLM tool surface: only run_python_in_sandbox and export_artifact
         assert "stage_file" not in toolkit.functions
         assert "stage_file" not in toolkit.async_functions
+        assert "run_python" not in toolkit.functions
+        assert "run_python" not in toolkit.async_functions
         assert not hasattr(toolkit, "list_sandbox_files")
         assert set(toolkit.async_functions) == {
-            "run_python",
+            "run_python_in_sandbox",
             "export_artifact",
         }
 
         channel = SideChannel()
         scope = make_run_scope(thread_id="t1", run_id="r1", user_id="u1")
         with bind_scope(scope), bind_channel(channel):
-            raw = await toolkit.run_python("print(1)", purpose="Compute rollup")
+            raw = await toolkit.run_python_in_sandbox("print(1)", purpose="Compute rollup")
 
         parsed = json.loads(raw)
         assert parsed["status"] == "error"
@@ -797,7 +803,7 @@ class TestToolkitAndBridgeModule:
             host_workspace_dir=missing_dir,
             workspace_sync=WorkspaceSyncMode.READ_ONLY,
         )
-        res = json.loads(await tk.run_python("print(1)", purpose="smoke"))
+        res = json.loads(await tk.run_python_in_sandbox("print(1)", purpose="smoke"))
         assert res["status"] == "success"
         assert not any(c[0] == "upload_file" for c in backend.calls)
 
@@ -842,8 +848,8 @@ class TestToolkitAndBridgeModule:
             workspace_max_file_bytes=512,
         )
 
-        # First run_python uploads only allowed files and reports synced_workspace_files
-        r1 = json.loads(await tk.run_python("print(1)", purpose="first"))
+        # First run_python_in_sandbox uploads only allowed files and reports synced_workspace_files
+        r1 = json.loads(await tk.run_python_in_sandbox("print(1)", purpose="first"))
         sb_name = mgr.sandbox_name()
         uploaded_paths = sorted(backend.files[sb_name])
         assert uploaded_paths == [
@@ -855,16 +861,16 @@ class TestToolkitAndBridgeModule:
         upload_count_1 = sum(1 for c in backend.calls if c[0] == "upload_file")
         assert upload_count_1 == 3
 
-        # Second run_python with no changes performs ZERO uploads and omits synced_workspace_files
-        r2 = json.loads(await tk.run_python("print(2)", purpose="second"))
+        # Second run_python_in_sandbox with no changes performs ZERO uploads and omits synced_workspace_files
+        r2 = json.loads(await tk.run_python_in_sandbox("print(2)", purpose="second"))
         assert "synced_workspace_files" not in r2
         assert sum(1 for c in backend.calls if c[0] == "upload_file") == 3
 
-        # Mid-session nested subdirectory file added by user / another tool appears on next run_python
+        # Mid-session nested subdirectory file added by user / another tool appears on next run_python_in_sandbox
         nested = ws / "reports" / "2026"
         nested.mkdir(parents=True)
         (nested / "q4.csv").write_text("a,b\n1,2\n", encoding="utf-8")
-        r3 = json.loads(await tk.run_python("print(3)", purpose="nested"))
+        r3 = json.loads(await tk.run_python_in_sandbox("print(3)", purpose="nested"))
         assert r3["synced_workspace_files"] == ["/sandbox/workspace/reports/2026/q4.csv"]
         assert any(
             c[0] == "ensure_directories" and "/sandbox/workspace/reports/2026" in c[1][1]
@@ -876,16 +882,18 @@ class TestToolkitAndBridgeModule:
         # External sandbox deletion + recreation bumps generation and re-syncs all workspace files
         backend.states.pop(sb_name)
         backend.files.pop(sb_name)
-        r4 = json.loads(await tk.run_python("print(4)", purpose="after-external-recreate"))
+        r4 = json.loads(
+            await tk.run_python_in_sandbox("print(4)", purpose="after-external-recreate")
+        )
         assert len(r4["synced_workspace_files"]) == 4
         assert sum(1 for c in backend.calls if c[0] == "upload_file") == 8
 
-        # Synced files list in run_python JSON is capped at 20 with total count reported
+        # Synced files list in run_python_in_sandbox JSON is capped at 20 with total count reported
         many_dir = ws / "bulk"
         many_dir.mkdir()
         for i in range(25):
             (many_dir / f"f{i:02d}.txt").write_text("v", encoding="utf-8")
-        r5 = json.loads(await tk.run_python("print(5)", purpose="bulk"))
+        r5 = json.loads(await tk.run_python_in_sandbox("print(5)", purpose="bulk"))
         assert len(r5["synced_workspace_files"]) == 20
         assert r5["synced_workspace_files_total"] == 25
 
@@ -917,7 +925,7 @@ class TestToolkitAndBridgeModule:
 
         backend.exec_python = _exec_and_write  # type: ignore[method-assign]
 
-        await tk.run_python("print('gen')", purpose="generate output")
+        await tk.run_python_in_sandbox("print('gen')", purpose="generate output")
         sb_name = mgr.sandbox_name()
         assert "/sandbox/workspace/outputs/old_host_output.txt" not in backend.files[sb_name]
         assert (ws / "outputs" / "sub" / "chart.txt").read_bytes() == b"chart-v1"
@@ -925,7 +933,7 @@ class TestToolkitAndBridgeModule:
         assert downloads_1 == 1
 
         # Running again without changing sandbox output does not re-download and does not sync-IN outputs/
-        await tk.run_python("print('noop')", purpose="second")
+        await tk.run_python_in_sandbox("print('noop')", purpose="second")
         assert sum(1 for c in backend.calls if c[0] == "download_file") == 1
         assert "/sandbox/workspace/outputs/sub/chart.txt" not in backend.files[sb_name]
 
@@ -961,7 +969,7 @@ class TestToolkitAndBridgeModule:
 
         backend.exec_python = _exec_and_emit  # type: ignore[method-assign]
 
-        res = json.loads(await tk.run_python("print('ok')", purpose="dotenv-and-caps"))
+        res = json.loads(await tk.run_python_in_sandbox("print('ok')", purpose="dotenv-and-caps"))
         assert res["status"] == "success"
         sb_name = mgr.sandbox_name()
         assert "/sandbox/workspace/.env" in backend.files[sb_name]
@@ -986,7 +994,7 @@ class TestToolkitAndBridgeModule:
             host_workspace_dir=ws_sym,
             workspace_sync=WorkspaceSyncMode.READ_WRITE,
         )
-        await tk_sym.run_python("print('sym')", purpose="symlink-outputs")
+        await tk_sym.run_python_in_sandbox("print('sym')", purpose="symlink-outputs")
         assert list(outside_dir.iterdir()) == []
 
         # Sync-OUT exception must not discard a successful ExecResult
@@ -994,7 +1002,7 @@ class TestToolkitAndBridgeModule:
             raise RuntimeError("disk full")
 
         with patch.object(tk, "_sync_workspace_out", side_effect=_boom):
-            isolated = json.loads(await tk.run_python("print('ok')", purpose="sync-err"))
+            isolated = json.loads(await tk.run_python_in_sandbox("print('ok')", purpose="sync-err"))
         assert isolated["status"] == "success"
         assert isolated["exit_code"] == 0
         assert "disk full" in isolated["workspace_sync_error"]
@@ -1437,3 +1445,515 @@ class TestInstructionsAndArtifacts:
             s for s in workflow["jobs"]["build-and-push"]["steps"] if s.get("id") == "meta"
         )
         assert "latest=false" in meta_step["with"]["flavor"]
+
+
+# ── 8. Security Hardening (P0.1 - P0.4, P1.1 - P1.2) ─────────────────────
+
+
+class TestSandboxSecurityHardening:
+    def test_p01_instructions_and_docstrings_security_hardening(self) -> None:
+        compute_text = build_sandbox_instructions(SandboxConfig(mode=SandboxMode.COMPUTE_ONLY))
+        assert "### Security & Secret Handling" in compute_text
+        assert "offline computation" in compute_text.lower()
+        assert "/proc/*/environ" in compute_text
+        assert ".env" in compute_text
+        assert "run_python_in_sandbox" in compute_text
+        assert "`run_python`" not in compute_text
+
+        egress_text = build_sandbox_instructions(
+            SandboxConfig(
+                mode=SandboxMode.SCOPED_EGRESS,
+                allowed_endpoints=[EndpointRule(host="api.example.com")],
+            )
+        )
+        assert "### Security & Secret Handling" in egress_text
+        assert "os.environ" in egress_text
+        assert "/proc/*/environ" in egress_text
+        assert "base64" in egress_text.lower()
+        assert "/sandbox/outputs" in egress_text
+
+        # Workspace auto-sync bullet accurately reflects workspace_allow_dotenv=True
+        dotenv_all_text = build_sandbox_instructions(
+            SandboxConfig(mode=SandboxMode.COMPUTE_ONLY),
+            workspace_sync=WorkspaceSyncMode.READ_WRITE,
+            workspace_allow_dotenv=True,
+        )
+        assert "`.env*` files are synced" in dotenv_all_text
+        assert "must not be printed, encoded" in dotenv_all_text
+        assert "base64" in dotenv_all_text.lower()
+
+        dotenv_scoped_text = build_sandbox_instructions(
+            SandboxConfig(mode=SandboxMode.SCOPED_EGRESS),
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+            workspace_allow_dotenv=True,
+            workspace_dotenv_allowed_keys=("PUBLIC_KEY", "READONLY_TOKEN"),
+        )
+        assert "only allowlisted `.env` keys (`PUBLIC_KEY`, `READONLY_TOKEN`) are synced" in (
+            dotenv_scoped_text
+        )
+        assert "must not be printed, encoded" in dotenv_scoped_text
+
+        # Toolkit passes workspace_allow_dotenv & workspace_dotenv_allowed_keys into instructions
+        backend = FakeSandboxBackend()
+        cfg = SandboxConfig(
+            mode=SandboxMode.SCOPED_EGRESS,
+            workspace_dotenv_allowed_keys=("SAFE_KEY",),
+        )
+        tk = OpenShellSandboxToolkit(
+            SandboxSessionManager(cfg, backend),
+            host_workspace_dir=Path("/tmp/unused"),
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+            workspace_allow_dotenv=True,
+        )
+        assert tk.instructions is not None
+        assert "`SAFE_KEY`" in tk.instructions
+        assert "### Security & Secret Handling" in tk.instructions
+
+        # Docstrings carry concise security boundaries
+        run_doc = OpenShellSandboxToolkit.run_python_in_sandbox.__doc__ or ""
+        export_doc = OpenShellSandboxToolkit.export_artifact.__doc__ or ""
+        assert "exfiltrate" in run_doc.lower() or "credentials" in run_doc.lower()
+        assert "credential" in export_doc.lower()
+
+    async def test_p02_tool_rename_and_deprecated_wrapper(self) -> None:
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(mgr)
+
+        assert "run_python_in_sandbox" in tk.async_functions
+        assert "run_python" not in tk.async_functions
+        assert "run_python" not in tk.functions
+        assert set(tk.async_functions) == {"run_python_in_sandbox", "export_artifact"}
+
+        with pytest.warns(DeprecationWarning, match="run_python_in_sandbox"):
+            raw = await tk.run_python("print('compat')", purpose="compat check")
+        parsed = json.loads(raw)
+        assert parsed["status"] == "success"
+        assert parsed["stdout"] == "ok\n"
+
+    async def test_p03_sync_in_credential_alignment_and_dotenv_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        ws = tmp_path / "ws_creds"
+        ws.mkdir()
+        (ws / "safe.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        (ws / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+        (ws / ".env.sample").write_text("SAMPLE=1\n", encoding="utf-8")
+
+        # Newly aligned credential directories
+        for cred_dir in (".ssh", ".aws", ".gnupg", ".kube"):
+            d = ws / cred_dir
+            d.mkdir()
+            (d / "config").write_text("secret", encoding="utf-8")
+
+        # Newly aligned credential files & globs
+        for cred_file in (
+            "prod.tfvars",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            ".pgpass",
+            "id_dsa",
+            "id_ecdsa.pub",
+            "credentials",
+            ".envrc",
+            ".env",
+            ".netrc",
+            ".pypirc",
+            "cert.p12",
+            "cert.pfx",
+        ):
+            (ws / cred_file).write_text("secret", encoding="utf-8")
+
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+        )
+        await tk.run_python_in_sandbox("print(1)", purpose="check sync exclusions")
+        sb_name = mgr.sandbox_name()
+        assert sorted(backend.files[sb_name]) == [
+            "/sandbox/workspace/.env.example",
+            "/sandbox/workspace/.env.sample",
+            "/sandbox/workspace/safe.csv",
+        ]
+
+        # Enabling workspace_allow_dotenv=True emits a warning
+        with caplog.at_level(logging.WARNING, logger="agno_harness.sandbox.toolkit"):
+            OpenShellSandboxToolkit(
+                mgr,
+                host_workspace_dir=ws,
+                workspace_sync=WorkspaceSyncMode.READ_ONLY,
+                workspace_allow_dotenv=True,
+            )
+        assert any("workspace_allow_dotenv=True" in rec.message for rec in caplog.records)
+
+    def test_p04_secret_redactor_patterns_literals_and_encodings(self) -> None:
+        import agno_harness
+
+        assert agno_harness.SecretRedactor is SecretRedactor
+
+        explicit_secret = "MyCustomSecret+/=9876"
+        redactor = SecretRedactor(secrets=[explicit_secret])
+
+        # 1. PEM private key block
+        pem = (
+            "prefix\n"
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEpAIBAAKCAQEAtokenbody12345\n"
+            "-----END RSA PRIVATE KEY-----\n"
+            "suffix"
+        )
+        redacted_pem = redactor.redact(pem)
+        assert "MIIEpAIBAAKCAQEAtokenbody12345" not in redacted_pem
+        assert "prefix" in redacted_pem and "suffix" in redacted_pem
+
+        # 2. Authorization Bearer & Basic headers
+        auth_text = (
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def\n"
+            "Authorization: Basic dXNlcjpzZWNyZXRwYXNz\n"
+        )
+        redacted_auth = redactor.redact(auth_text)
+        assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in redacted_auth
+        assert "dXNlcjpzZWNyZXRwYXNz" not in redacted_auth
+        assert "Authorization: Bearer [REDACTED]" in redacted_auth
+        assert "Authorization: Basic [REDACTED]" in redacted_auth
+
+        # 3. Built-in provider tokens (sk-, sk-proj-, sk-ant-, GitHub, AWS, Slack)
+        tokens = [
+            "sk-1234567890abcdef1234",
+            "sk-proj-abc1234567890xyz99",
+            "sk-ant-api03-abcdef1234567890",
+            "ghp_1234567890abcdefghij123456",
+            "github_pat_11ABCDEF0123456789_xyz987654321",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-123456789012-abcdefghijkl",
+        ]
+        for tok in tokens:
+            out = redactor.redact(f"found {tok} in output")
+            assert tok not in out, f"Failed to redact token {tok!r}: {out!r}"
+            assert "[REDACTED]" in out
+
+        # 4. High-entropy secret/token/api_key/password assignments (keeping keys readable)
+        assign_text = (
+            "DB_PASSWORD=S3cr3t!Pass9988\n"
+            '{"api_key": "k9Xm2pQ8vL4nR7wZ", "token_count": 12345678}\n'
+            'client_secret = "placeholder"\n'
+        )
+        redacted_assign = redactor.redact(assign_text)
+        assert "S3cr3t!Pass9988" not in redacted_assign
+        assert "DB_PASSWORD=[REDACTED]" in redacted_assign
+        assert "k9Xm2pQ8vL4nR7wZ" not in redacted_assign
+        assert '"api_key": "[REDACTED]"' in redacted_assign
+        assert '"token_count": 12345678' in redacted_assign
+        assert '"placeholder"' in redacted_assign
+
+        # 5. Explicit literal + Base64 (std, urlsafe, unpadded) + URL-encoded (quote, quote_plus)
+        b64_std = base64.b64encode(explicit_secret.encode()).decode()
+        b64_std_nopad = b64_std.rstrip("=")
+        b64_url = base64.urlsafe_b64encode(explicit_secret.encode()).decode()
+        b64_url_nopad = b64_url.rstrip("=")
+        url_q = quote(explicit_secret, safe="")
+        url_qp = quote_plus(explicit_secret)
+
+        for variant in (
+            explicit_secret,
+            b64_std,
+            b64_std_nopad,
+            b64_url,
+            b64_url_nopad,
+            url_q,
+            url_qp,
+        ):
+            res = redactor.redact(f"leaked={variant} done")
+            assert variant not in res, f"Variant {variant!r} leaked in {res!r}"
+            assert res == "leaked=[REDACTED] done"
+
+    async def test_p04_toolkit_redacts_outputs_hints_exceptions_and_harvests_dotenv(
+        self, tmp_path: Path
+    ) -> None:
+        ws = tmp_path / "ws_redact"
+        ws.mkdir()
+        harvested_v1 = "HarvSecret_One_98765"
+        harvested_v2 = "HarvSecret_Two_54321"
+        (ws / ".env").write_text(
+            f"SERVICE_TOKEN={harvested_v1}\n"
+            "DEBUG=true\n"
+            "PORT=80801234\n"
+            "NOTE=placeholder\n"
+            "SHORT=abc\n",
+            encoding="utf-8",
+        )
+
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+            workspace_allow_dotenv=True,
+            redact_secrets=["ExplicitSecret_42"],
+        )
+
+        b64_harv = base64.b64encode(harvested_v1.encode()).decode().rstrip("=")
+        backend.next_exec_result = ExecResult(
+            exit_code=1,
+            stdout=f"raw={harvested_v1} b64={b64_harv} port=80801234 note=placeholder",
+            stderr="err ExplicitSecret_42 and AKIAIOSFODNN7EXAMPLE",
+            elapsed_seconds=0.5,
+            recovery_hint="Retry without sk-proj-1234567890abcdef12",
+        )
+        res1 = json.loads(await tk.run_python_in_sandbox("print(1)", purpose="redact test"))
+        assert harvested_v1 not in res1["stdout"]
+        assert b64_harv not in res1["stdout"]
+        assert "port=80801234" in res1["stdout"]
+        assert "note=placeholder" in res1["stdout"]
+        assert "ExplicitSecret_42" not in res1["stderr"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in res1["stderr"]
+        assert "sk-proj-1234567890abcdef12" not in res1["recovery_hint"]
+
+        # Re-sync after .env changes updates harvested secrets cleanly (old removed, new added)
+        (ws / ".env").write_text(f"SERVICE_TOKEN={harvested_v2}\n", encoding="utf-8")
+        backend.next_exec_result = ExecResult(
+            exit_code=0,
+            stdout=f"new={harvested_v2}",
+            stderr="",
+            elapsed_seconds=0.1,
+        )
+        res2 = json.loads(await tk.run_python_in_sandbox("print(2)", purpose="resync redact"))
+        assert harvested_v2 not in res2["stdout"]
+        assert harvested_v2 in tk.redactor.known_secrets
+        assert harvested_v1 not in tk.redactor.known_secrets
+
+        # Caught exception is redacted BEFORE returning JSON and emitting EVENT_SANDBOX_EXEC_FINISHED
+        channel = SideChannel()
+        with (
+            bind_channel(channel),
+            patch.object(
+                backend,
+                "exec_python",
+                side_effect=RuntimeError("boom with ExplicitSecret_42 and AKIAIOSFODNN7EXAMPLE"),
+            ),
+        ):
+            err_res = json.loads(await tk.run_python_in_sandbox("print(3)", purpose="exc redact"))
+
+        assert err_res["status"] == "error"
+        assert "ExplicitSecret_42" not in err_res["error"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in err_res["error"]
+        events = channel.drain_nowait()
+        finished = [e for e in events if e.event_name == EVENT_SANDBOX_EXEC_FINISHED]
+        assert len(finished) == 1
+        assert "ExplicitSecret_42" not in finished[0].payload["error"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in finished[0].payload["error"]
+
+        # redact_output=False opts out cleanly
+        tk_off = OpenShellSandboxToolkit(mgr, redact_output=False)
+        backend.next_exec_result = ExecResult(
+            exit_code=0, stdout="AKIAIOSFODNN7EXAMPLE", stderr="", elapsed_seconds=0.1
+        )
+        raw_res = json.loads(await tk_off.run_python_in_sandbox("print(4)", purpose="no redact"))
+        assert raw_res["stdout"] == "AKIAIOSFODNN7EXAMPLE"
+
+    async def test_p11_scoped_dotenv_key_allowlist(self, tmp_path: Path) -> None:
+        # Config normalization and validation
+        cfg = SandboxConfig(
+            mode=SandboxMode.SCOPED_EGRESS,
+            workspace_dotenv_allowed_keys=[" ALLOWED_A ", "ALLOWED_B", "ALLOWED_A"],
+        )
+        assert cfg.workspace_dotenv_allowed_keys == ("ALLOWED_A", "ALLOWED_B")
+
+        with pytest.raises(ValidationError):
+            SandboxConfig(workspace_dotenv_allowed_keys="BARE_STRING")  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            SandboxConfig(workspace_dotenv_allowed_keys=["BAD=KEY"])
+
+        ws = tmp_path / "ws_scoped_env"
+        ws.mkdir()
+        (ws / ".env").write_text(
+            "# comment\n"
+            "ALLOWED_A=public-endpoint-1\n"
+            "export ALLOWED_B='SecretAllowlisted_99'\n"
+            "FORBIDDEN_KEY=SuperPrivateMasterKey_777\n",
+            encoding="utf-8",
+        )
+        (ws / ".env.example").write_text("FORBIDDEN_KEY=example_only\n", encoding="utf-8")
+
+        backend = FakeSandboxBackend()
+        uploaded_local_paths: list[Path] = []
+        orig_upload = backend.upload_file
+
+        async def _spy_upload(
+            name: str,
+            local_path: Path,
+            sandbox_path: str,
+            *,
+            workspace: str,
+            allowed_root: str = "/sandbox/data",
+        ) -> str:
+            uploaded_local_paths.append(local_path)
+            return await orig_upload(
+                name, local_path, sandbox_path, workspace=workspace, allowed_root=allowed_root
+            )
+
+        backend.upload_file = _spy_upload  # type: ignore[method-assign]
+
+        mgr = SandboxSessionManager(cfg, backend)
+        # Toolkit inherits config allowlist when toolkit arg is omitted
+        tk_inherited = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+            workspace_allow_dotenv=True,
+        )
+        assert tk_inherited.workspace_dotenv_allowed_keys == ("ALLOWED_A", "ALLOWED_B")
+
+        # Toolkit arg overrides config allowlist
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_ONLY,
+            workspace_allow_dotenv=True,
+            workspace_dotenv_allowed_keys=["ALLOWED_B"],
+        )
+        assert tk.workspace_dotenv_allowed_keys == ("ALLOWED_B",)
+
+        await tk.run_python_in_sandbox("print(1)", purpose="scoped dotenv 1")
+        sb_name = mgr.sandbox_name()
+        uploaded_env = backend.files[sb_name]["/sandbox/workspace/.env"].decode("utf-8")
+        assert "ALLOWED_B=SecretAllowlisted_99" in uploaded_env
+        assert "ALLOWED_A" not in uploaded_env
+        assert "FORBIDDEN_KEY" not in uploaded_env
+        assert "SuperPrivateMasterKey_777" not in uploaded_env
+
+        # .env.example stays unfiltered
+        assert (
+            b"FORBIDDEN_KEY=example_only"
+            in backend.files[sb_name]["/sandbox/workspace/.env.example"]
+        )
+
+        # Temp file used for filtered upload must be cleaned up
+        temp_uploads = [p for p in uploaded_local_paths if ".ah_dotenv_" in p.name]
+        assert len(temp_uploads) == 1
+        assert not temp_uploads[0].exists()
+
+        # Modifying ONLY a non-allowlisted key does NOT trigger a re-upload
+        uploads_before = sum(1 for c in backend.calls if c[0] == "upload_file")
+        (ws / ".env").write_text(
+            "ALLOWED_A=changed-still-excluded\n"
+            "ALLOWED_B=SecretAllowlisted_99\n"
+            "FORBIDDEN_KEY=DifferentMasterKey_888\n",
+            encoding="utf-8",
+        )
+        await tk.run_python_in_sandbox("print(2)", purpose="non-allowlisted edit")
+        assert sum(1 for c in backend.calls if c[0] == "upload_file") == uploads_before
+
+        # Modifying an allowlisted key DOES trigger incremental re-upload and redactor update
+        (ws / ".env").write_text(
+            "ALLOWED_B=UpdatedAllowlisted_42\nFORBIDDEN_KEY=DifferentMasterKey_888\n",
+            encoding="utf-8",
+        )
+        await tk.run_python_in_sandbox("print(3)", purpose="allowlisted edit")
+        assert sum(1 for c in backend.calls if c[0] == "upload_file") == uploads_before + 1
+        updated_env = backend.files[sb_name]["/sandbox/workspace/.env"].decode("utf-8")
+        assert "ALLOWED_B=UpdatedAllowlisted_42" in updated_env
+        assert "FORBIDDEN_KEY" not in updated_env
+        assert "UpdatedAllowlisted_42" in tk.redactor.known_secrets
+        assert "SecretAllowlisted_99" not in tk.redactor.known_secrets
+        assert "DifferentMasterKey_888" not in tk.redactor.known_secrets
+
+    async def test_p12_export_and_sync_out_secret_guard(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        ws = tmp_path / "ws_out_guard"
+        ws.mkdir()
+        artifacts = tmp_path / "artifacts"
+
+        backend = FakeSandboxBackend()
+        mgr = SandboxSessionManager(SandboxConfig(), backend)
+        tk = OpenShellSandboxToolkit(
+            mgr,
+            artifact_root_dir=artifacts,
+            host_workspace_dir=ws,
+            workspace_sync=WorkspaceSyncMode.READ_WRITE,
+            redact_secrets=["ExportSecret_9999"],
+        )
+
+        sb_name = await mgr.ensure_ready()
+        # Populate outputs with credential paths, leaky text, binary, and non-UTF-8 files
+        backend.files[sb_name]["/sandbox/outputs/.env"] = b"API_KEY=ExportSecret_9999\n"
+        backend.files[sb_name]["/sandbox/outputs/.ssh/id_rsa"] = b"PRIVATE"
+        backend.files[sb_name]["/sandbox/outputs/.aws/credentials"] = b"AWS"
+        backend.files[sb_name]["/sandbox/outputs/sub/server.key"] = b"KEY"
+        backend.files[sb_name]["/sandbox/outputs/prod.tfstate"] = b"{}"
+        backend.files[sb_name]["/sandbox/outputs/sub/.pgpass"] = b"pg"
+        backend.files[sb_name]["/sandbox/outputs/.envrc"] = b"export X=1"
+        backend.files[sb_name]["/sandbox/outputs/report.json"] = (
+            b'{"msg": "leaked ExportSecret_9999 and AKIAIOSFODNN7EXAMPLE"}\n'
+        )
+        backend.files[sb_name]["/sandbox/outputs/chart.png"] = (
+            b"\x89PNG\r\n\x1a\nExportSecret_9999\x00binary"
+        )
+        backend.files[sb_name]["/sandbox/outputs/latin1.txt"] = b"\xff\xfeExportSecret_9999"
+
+        # 1. export_artifact blocks credential source paths and credential destination filenames
+        for blocked_src in (
+            "/sandbox/outputs/.env",
+            "/sandbox/outputs/.ssh/id_rsa",
+            "/sandbox/outputs/.aws/credentials",
+            "/sandbox/outputs/sub/server.key",
+            "/sandbox/outputs/prod.tfstate",
+            "/sandbox/outputs/sub/.pgpass",
+            "/sandbox/outputs/.envrc",
+        ):
+            res = json.loads(await tk.export_artifact(blocked_src, filename="innocent.txt"))
+            assert res["status"] == "error", f"Expected block for {blocked_src}"
+            assert not (artifacts / "innocent.txt").exists()
+
+        res_bad_dest = json.loads(
+            await tk.export_artifact("/sandbox/outputs/report.json", filename=".env")
+        )
+        assert res_bad_dest["status"] == "error"
+        assert not (artifacts / ".env").exists()
+
+        # 2. export_artifact redacts small UTF-8 text deliverables, leaves binary & non-UTF-8 untouched
+        ok_json = json.loads(await tk.export_artifact("/sandbox/outputs/report.json"))
+        assert ok_json["status"] == "success"
+        persisted_json = (artifacts / "report.json").read_text(encoding="utf-8")
+        assert "ExportSecret_9999" not in persisted_json
+        assert "AKIAIOSFODNN7EXAMPLE" not in persisted_json
+        assert "[REDACTED]" in persisted_json
+        assert ok_json["size_bytes"] == (artifacts / "report.json").stat().st_size
+
+        ok_png = json.loads(await tk.export_artifact("/sandbox/outputs/chart.png"))
+        assert ok_png["status"] == "success"
+        assert (artifacts / "chart.png").read_bytes() == (
+            b"\x89PNG\r\n\x1a\nExportSecret_9999\x00binary"
+        )
+
+        ok_latin = json.loads(await tk.export_artifact("/sandbox/outputs/latin1.txt"))
+        assert ok_latin["status"] == "success"
+        assert (artifacts / "latin1.txt").read_bytes() == b"\xff\xfeExportSecret_9999"
+
+        # 3. _sync_workspace_out skips credential paths with warning & redacts text deliverables
+        with caplog.at_level(logging.WARNING, logger="agno_harness.sandbox.toolkit"):
+            await tk.run_python_in_sandbox("print('sync out')", purpose="sync-out guard")
+
+        out_dir = ws / "outputs"
+        assert not (out_dir / ".env").exists()
+        assert not (out_dir / ".ssh" / "id_rsa").exists()
+        assert not (out_dir / ".aws" / "credentials").exists()
+        assert not (out_dir / "sub" / "server.key").exists()
+        assert not (out_dir / "prod.tfstate").exists()
+        assert not (out_dir / "sub" / ".pgpass").exists()
+        assert not (out_dir / ".envrc").exists()
+        assert any("Skipping sync-OUT for blocked credential" in r.message for r in caplog.records)
+
+        synced_report = (out_dir / "report.json").read_text(encoding="utf-8")
+        assert "ExportSecret_9999" not in synced_report
+        assert "AKIAIOSFODNN7EXAMPLE" not in synced_report
+        assert "[REDACTED]" in synced_report
+        assert (out_dir / "chart.png").read_bytes() == (
+            b"\x89PNG\r\n\x1a\nExportSecret_9999\x00binary"
+        )
+        assert (out_dir / "latin1.txt").read_bytes() == b"\xff\xfeExportSecret_9999"

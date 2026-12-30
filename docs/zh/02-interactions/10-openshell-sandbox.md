@@ -102,10 +102,28 @@ sandbox_toolkit = OpenShellSandboxToolkit(
 ```
 
 - **Fail-closed 校验**：开启 `workspace_sync` 但未提供 `host_workspace_dir` 时会直接抛出 `ValueError`。
-- **极简 LLM 工具面**：`OpenShellSandboxToolkit` 仅注册 `run_python` 与 `export_artifact`（以及仅在 `SCOPED_EGRESS` 且开启动态出站时注册的 `request_egress_domain`）。模型直接在 `run_python` 中通过 `Path.rglob`、`ls`/`head`/`wc -l` 或 `duckdb`/`pandas` 预览一次往返检查 `/sandbox/workspace`、`/sandbox/data` 与 `/sandbox/outputs`，宿主目录读取仍由 `WorkspaceToolkit` 负责。
-- **增量 Sync-IN（`READ_ONLY` / `READ_WRITE`）**：在每次 `run_python` 之前，仅将新增或变更的文件（含多级子目录）增量上传到 `/sandbox/workspace/`，并在 `run_python` 返回 JSON 中附上 `synced_workspace_files`（最多 20 条）；自动排除密钥文件（`.env`、`*.pem`、`*.key`、`credentials.json` 等，放行 `.env.example`/`.env.sample`）、版本控制/缓存目录（`.git`、`.venv`、`node_modules`、`__pycache__`）、所有文件与目录软链接及超限大文件；沙箱重建时自动失效快照并重新全量同步。
-- **显式开启 `.env` 同步（`workspace_allow_dotenv=True`）**：默认 `False`（fail-closed）。如业务场景确需将工作区内的 `.env` 同步入沙箱，可显式传入 `workspace_allow_dotenv=True`（仍严格拦截 `.git/`、`*.pem`、`*.key`、`id_rsa*`、`id_ed25519*`、软链接及超限文件），并强烈建议配合最小权限只读 Key 与 `SandboxMode.SCOPED_EGRESS` 白名单端点使用。
-- **增量 Sync-OUT（仅 `READ_WRITE`）**：每次 `run_python` 结束后，自动将 `/sandbox/outputs/` 中新增或变更的文件（含多级子目录，受 `workspace_max_file_bytes` / `workspace_max_total_bytes` 限制且跳过软链接）同步回 `{host_workspace_dir}/outputs/`（且 Sync-IN 会跳过 `outputs/` 防止回环）。
+- **极简 LLM 工具面**：`OpenShellSandboxToolkit` 仅注册 `run_python_in_sandbox` 与 `export_artifact`（以及仅在 `SCOPED_EGRESS` 且开启动态出站时注册的 `request_egress_domain`）。模型直接在 `run_python_in_sandbox` 中通过 `Path.rglob`、`ls`/`head`/`wc -l` 或 `duckdb`/`pandas` 预览一次往返检查 `/sandbox/workspace`、`/sandbox/data` 与 `/sandbox/outputs`，宿主目录读取仍由 `WorkspaceToolkit` 负责。
+- **增量 Sync-IN（`READ_ONLY` / `READ_WRITE`）**：在每次 `run_python_in_sandbox` 之前，仅将新增或变更的文件（含多级子目录）增量上传到 `/sandbox/workspace/`，并在 `run_python_in_sandbox` 返回 JSON 中附上 `synced_workspace_files`（最多 20 条）；自动排除密钥文件（`.env*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`id_rsa*`、`id_dsa*`、`id_ecdsa*`、`id_ed25519*`、`credentials`、`credentials.json`、`.npmrc`、`.pypirc`、`.netrc`、`.pgpass`、`.envrc`、`*.tfvars`、`*.tfstate*`，放行 `.env.example`/`.env.sample`）、凭证/版本控制/缓存目录（`.ssh`、`.aws`、`.gnupg`、`.kube`、`.git`、`.venv`、`node_modules`、`__pycache__`）、所有文件与目录软链接及超限大文件；沙箱重建时自动失效快照并重新全量同步。
+- **显式开启 `.env` 同步与 Key 白名单（`workspace_allow_dotenv=True`、`workspace_dotenv_allowed_keys`）**：默认 `False`（fail-closed），启用时会输出安全告警日志。如业务场景确需向沙箱提供部分 `.env` 变量，建议同时配置 `workspace_dotenv_allowed_keys`（可在 `SandboxConfig` 或 `OpenShellSandboxToolkit` 上配置，后者优先）。配置白名单后，宿主侧会先解析 `.env` / `.env.*` 并仅合成包含白名单 Key 的干净文件再上传，非白名单密钥绝不进入沙箱。强烈建议配合最小权限只读 Key 与 `SandboxMode.SCOPED_EGRESS` 白名单端点使用：
+
+```python
+from agno_harness import OpenShellSandboxToolkit, SandboxConfig, SandboxMode, WorkspaceSyncMode
+
+config = SandboxConfig(
+    mode=SandboxMode.SCOPED_EGRESS,
+    workspace_dotenv_allowed_keys=("PUBLIC_API_BASE", "ANALYTICS_READONLY_TOKEN"),
+)
+sandbox_toolkit = OpenShellSandboxToolkit(
+    sessions,
+    host_workspace_dir="workspaces/{user_id}/{thread_id}",
+    workspace_sync=WorkspaceSyncMode.READ_WRITE,
+    workspace_allow_dotenv=True,
+    # 可选：在 Toolkit 侧覆盖 config.workspace_dotenv_allowed_keys
+    workspace_dotenv_allowed_keys=("ANALYTICS_READONLY_TOKEN",),
+)
+```
+
+- **增量 Sync-OUT（仅 `READ_WRITE`）与输出脱敏防线**：每次 `run_python_in_sandbox` 结束后，自动将 `/sandbox/outputs/` 中新增或变更的文件（含多级子目录，受 `workspace_max_file_bytes` / `workspace_max_total_bytes` 限制且跳过软链接）同步回 `{host_workspace_dir}/outputs/`（且 Sync-IN 会跳过 `outputs/` 防止回环）。`export_artifact` 与 Sync-OUT 均会拦截凭证类路径与文件名（`.env*`、私钥、`.ssh/`、`.aws/`、`.gnupg/`、`.kube/`、`*.tfvars`、`*.tfstate*` 等）；默认开启 `redact_output=True` 时，还会通过 `SecretRedactor` 对 `stdout`、`stderr`、`recovery_hint`、错误消息以及不超过 5 MiB 的 UTF-8 文本产物进行脱敏（支持传入 `redact_secrets=[...]`、自动采集已同步 `.env*` 中的非平凡密钥值，并覆盖 Base64 与 URL 编码变体）。
 - **大脚本（> 24 KiB）透明执行**：`OpenShellBackend.exec_python` 检测到脚本大于 24 KiB 时，会自动上传到 `/tmp` 临时脚本并通过 `runpy.run_path` 执行并在 `finally` 清理，无感绕过 OpenShell gRPC 的 32 KiB 单参数限制，小脚本仍走直连 `-c` 零开销。
 
 - 在应用启动阶段调用 `sessions.start_reaper(interval_seconds=60.0)`、退出时 `await sessions.stop_reaper()`，可自动停止空闲沙箱并在后续对话唤醒时保留 `/sandbox/data` 与 `/sandbox/outputs`。

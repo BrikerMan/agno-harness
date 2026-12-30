@@ -6,6 +6,7 @@ import ipaddress
 import posixpath
 import re
 import socket
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
 
@@ -174,6 +175,32 @@ def _normalize_abs_posix(raw: str, *, field_name: str) -> str:
     return normalized
 
 
+def normalize_dotenv_allowed_keys(
+    keys: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    """Validate and normalize an optional sequence of allowed ``.env`` key names."""
+    if keys is None:
+        return None
+    if isinstance(keys, (str, bytes)):
+        raise ValueError(
+            "workspace_dotenv_allowed_keys must be a sequence of key names, not a bare string."
+        )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_key in keys:
+        if not isinstance(raw_key, str):
+            raise ValueError(
+                f"workspace_dotenv_allowed_keys entries must be strings, got {type(raw_key).__name__}."
+            )
+        cleaned = raw_key.strip()
+        if not cleaned or any(ch in cleaned for ch in ("=", "\n", "\r", "\x00", " ", "\t")):
+            raise ValueError(f"Invalid dotenv allowlist key name: {raw_key!r}")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return tuple(normalized)
+
+
 class EndpointRule(BaseModel):
     """One allowed network endpoint for ``scoped-egress`` sandboxes."""
 
@@ -240,6 +267,7 @@ class SandboxConfig(BaseModel):
     heartbeat_interval_seconds: int = Field(default=12, ge=1)
     data_dir: str = "/sandbox/data"
     outputs_dir: str = "/sandbox/outputs"
+    workspace_dotenv_allowed_keys: tuple[str, ...] | None = None
     preinstalled_packages: list[str] = Field(
         default_factory=lambda: list(DEFAULT_PREINSTALLED_PACKAGES)
     )
@@ -265,6 +293,13 @@ class SandboxConfig(BaseModel):
     @classmethod
     def _check_python_bin(cls, value: str) -> str:
         return _normalize_abs_posix(value, field_name="python_bin")
+
+    @field_validator("workspace_dotenv_allowed_keys", mode="before")
+    @classmethod
+    def _check_workspace_dotenv_allowed_keys(cls, value: Any) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        return normalize_dotenv_allowed_keys(value)
 
     @model_validator(mode="after")
     def _enforce_compute_only_fail_closed(self) -> SandboxConfig:
