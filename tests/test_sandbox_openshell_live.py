@@ -423,7 +423,7 @@ async def test_live_8_toolkit_and_bridge_module_end_to_end(tmp_path: Path) -> No
             assert staged == "/sandbox/data/metrics.csv"
 
             exec_res = json.loads(
-                await toolkit.run_python(
+                await toolkit.run_python_in_sandbox(
                     """
 import json, duckdb
 rows = duckdb.sql("SELECT sum(revenue) FROM read_csv_auto('/sandbox/data/metrics.csv')").fetchall()
@@ -460,7 +460,7 @@ print(total)
             assert egress_res["status"] == "success", egress_res
 
             fetch_res = json.loads(
-                await toolkit.run_python(
+                await toolkit.run_python_in_sandbox(
                     "import httpx; print(httpx.get('https://example.com', timeout=20.0).status_code)",
                     purpose="Fetch example.com after dynamic policy update",
                 )
@@ -638,7 +638,7 @@ async def test_live_10_workspace_incremental_sync_and_large_script(tmp_path: Pat
         with bind_scope(scope):
             # Step 1: Verify initial + nested files synced and .env excluded
             r1 = json.loads(
-                await toolkit.run_python(
+                await toolkit.run_python_in_sandbox(
                     "import os; from pathlib import Path; "
                     "print(Path('/sandbox/workspace/initial.txt').read_text().strip(), "
                     "Path('/sandbox/workspace/reports/2026/q4.csv').read_text().splitlines()[-1], "
@@ -665,7 +665,7 @@ async def test_live_10_workspace_incremental_sync_and_large_script(tmp_path: Pat
             assert len(large_script.encode("utf-8")) > 35_000
 
             r2 = json.loads(
-                await toolkit.run_python(
+                await toolkit.run_python_in_sandbox(
                     large_script,
                     purpose="Read mid-session host file from >35 KiB script and write nested output",
                 )

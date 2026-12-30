@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 from .config import DynamicEgressPolicy, SandboxConfig, SandboxMode, WorkspaceSyncMode
@@ -13,6 +14,8 @@ def build_sandbox_instructions(
     workspace_sync: WorkspaceSyncMode
     | Literal["off", "read-only", "read-write"] = WorkspaceSyncMode.OFF,
     workspace_sandbox_dir: str = "/sandbox/workspace",
+    workspace_allow_dotenv: bool = False,
+    workspace_dotenv_allowed_keys: Sequence[str] | None = None,
 ) -> str:
     """Render concise, actionable system instructions for the sandbox toolkit."""
     sync_mode = WorkspaceSyncMode(workspace_sync)
@@ -64,15 +67,57 @@ def build_sandbox_instructions(
             )
         lines.append("")
 
+    # Security & Secret Handling (always emitted for both compute-only and scoped-egress)
+    security_lines: list[str] = ["### Security & Secret Handling"]
+    if config.mode == SandboxMode.COMPUTE_ONLY:
+        security_lines.append(
+            "- **Offline computation only**: Use this sandbox strictly for offline computation on staged/provided data — do not attempt external data fetching."
+        )
+    if config.mode == SandboxMode.SCOPED_EGRESS or workspace_allow_dotenv:
+        security_lines.append(
+            "- **No secret disclosure**: Strictly forbid probing or inspecting `os.environ`, `/proc/*/environ`, `.env*` files, private keys, or credentials for disclosure."
+        )
+        security_lines.append(
+            f"- **No secret exfiltration**: Strictly forbid printing, base64/hex/URL-encoding, writing to `{config.outputs_dir}`, or transmitting any secrets or environment variables over stdout/stderr, exported artifacts, or network."
+        )
+    else:
+        security_lines.append(
+            "- **No secret or environment probing**: Strictly forbid probing, reading, printing, base64/hex/URL-encoding, or exporting any environment variables (`os.environ`), `/proc/*/environ`, `.env*` files, private keys, or credentials."
+        )
+        security_lines.append(
+            f"- **Artifact hygiene**: Never write secrets, credential material, or `.env*` files into `{config.outputs_dir}/`, and never attempt to export credential files via `export_artifact`."
+        )
+    security_lines.append("")
+    lines.extend(security_lines)
+
     if sync_mode != WorkspaceSyncMode.OFF:
+        if workspace_allow_dotenv:
+            if workspace_dotenv_allowed_keys is not None:
+                allowed_list = (
+                    ", ".join(f"`{k}`" for k in workspace_dotenv_allowed_keys)
+                    if workspace_dotenv_allowed_keys
+                    else "none"
+                )
+                dotenv_note = (
+                    f"only allowlisted `.env` keys ({allowed_list}) are synced; all other secrets and VCS/cache directories are excluded — "
+                    f"synced `.env` values strictly must not be printed, encoded, written to `{config.outputs_dir}`, or exported"
+                )
+            else:
+                dotenv_note = (
+                    "`.env*` files are synced while keys/certificates and VCS/cache directories are excluded — "
+                    f"synced `.env*` contents strictly must not be printed, encoded, written to `{config.outputs_dir}`, or exported"
+                )
+        else:
+            dotenv_note = "secrets, `.env*` files, and VCS/cache directories are excluded"
+
         sync_lines = [
             f"### Host Workspace Auto-Sync (`{sync_mode}`)",
-            f"- Host workspace files are incrementally synced into `{workspace_sandbox_dir}/` before every `run_python` call (secrets and VCS/cache directories are excluded). Newly synced paths are returned in `synced_workspace_files`.",
-            f"- Inspect synced files and schemas directly inside `run_python` (e.g. `Path('{workspace_sandbox_dir}').rglob('*')`, `head`/`ls`/`wc -l`, `duckdb`/`pandas` previews) in one round-trip.",
+            f"- Host workspace files are incrementally synced into `{workspace_sandbox_dir}/` before every `run_python_in_sandbox` call ({dotenv_note}). Newly synced paths are returned in `synced_workspace_files`.",
+            f"- Inspect synced files and schemas directly inside `run_python_in_sandbox` (e.g. `Path('{workspace_sandbox_dir}').rglob('*')`, `head`/`ls`/`wc -l`, `duckdb`/`pandas` previews) in one round-trip.",
         ]
         if sync_mode == WorkspaceSyncMode.READ_WRITE:
             sync_lines.append(
-                f"- Files written under `{config.outputs_dir}/` are automatically synced back to the host workspace `outputs/` directory after `run_python`."
+                f"- Files written under `{config.outputs_dir}/` are automatically synced back to the host workspace `outputs/` directory after `run_python_in_sandbox`."
             )
         sync_lines.append("")
         lines.extend(sync_lines)
@@ -88,7 +133,7 @@ def build_sandbox_instructions(
             "(always parse timestamps defensively with `pd.to_datetime(..., errors='coerce')`, handle missing values explicitly, and guard divisions by zero). "
             "Note that DuckDB 2.x removed `Relation.fetchone()`; prefer `.fetchall()`, `.limit(1).fetchall()`, or `.df()`. "
             f"Write final charts, spreadsheets, or reports to `{config.outputs_dir}/`, then call `export_artifact` to deliver each artifact to the user.",
-            "3. **Follow-up Turns**: Inspect existing files and schemas directly inside `run_python` in one round-trip "
+            "3. **Follow-up Turns**: Inspect existing files and schemas directly inside `run_python_in_sandbox` in one round-trip "
             f"(e.g. `Path('{config.data_dir}').rglob('*')`, `ls`/`head`/`wc -l`, `duckdb`/`pandas` previews) and reuse persisted datasets in `{config.data_dir}/` offline instead of re-fetching upstream data.",
         ]
     )

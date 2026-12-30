@@ -43,6 +43,7 @@ from .protocol import (
     SandboxFileInfo,
     SandboxState,
 )
+from .redaction import SecretRedactor
 from .toolkit import OpenShellSandboxToolkit
 
 __all__ = [
@@ -80,6 +81,7 @@ __all__ = [
     "SandboxProgressEvent",
     "SandboxSessionManager",
     "SandboxState",
+    "SecretRedactor",
     "WorkspaceSyncMode",
     "build_sandbox_instructions",
     "detect_recovery_hint",

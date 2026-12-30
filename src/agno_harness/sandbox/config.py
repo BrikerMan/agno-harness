@@ -6,6 +6,7 @@ import ipaddress
 import posixpath
 import re
 import socket
+from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any
 
@@ -104,6 +105,7 @@ OFFICE_PREINSTALLED_PACKAGES: tuple[str, ...] = (
 )
 
 _HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DOTENV_KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _validate_endpoint_host(raw: str) -> str:
@@ -174,6 +176,34 @@ def _normalize_abs_posix(raw: str, *, field_name: str) -> str:
     return normalized
 
 
+def normalize_dotenv_allowed_keys(
+    keys: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    """Validate and normalize an optional sequence of allowed ``.env`` key names."""
+    if keys is None:
+        return None
+    if isinstance(keys, (str, bytes, Mapping)) or not isinstance(keys, Iterable):
+        raise ValueError(
+            "workspace_dotenv_allowed_keys must be an iterable of key names, not a string, mapping, or scalar."
+        )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_key in keys:
+        if not isinstance(raw_key, str):
+            raise ValueError(
+                f"workspace_dotenv_allowed_keys entries must be strings, got {type(raw_key).__name__}."
+            )
+        cleaned = raw_key.strip()
+        if not _DOTENV_KEY_NAME_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid dotenv allowlist key name {raw_key!r}; must match ^[A-Za-z_][A-Za-z0-9_]*$."
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return tuple(normalized)
+
+
 class EndpointRule(BaseModel):
     """One allowed network endpoint for ``scoped-egress`` sandboxes."""
 
@@ -240,6 +270,7 @@ class SandboxConfig(BaseModel):
     heartbeat_interval_seconds: int = Field(default=12, ge=1)
     data_dir: str = "/sandbox/data"
     outputs_dir: str = "/sandbox/outputs"
+    workspace_dotenv_allowed_keys: tuple[str, ...] | None = None
     preinstalled_packages: list[str] = Field(
         default_factory=lambda: list(DEFAULT_PREINSTALLED_PACKAGES)
     )
@@ -265,6 +296,13 @@ class SandboxConfig(BaseModel):
     @classmethod
     def _check_python_bin(cls, value: str) -> str:
         return _normalize_abs_posix(value, field_name="python_bin")
+
+    @field_validator("workspace_dotenv_allowed_keys", mode="before")
+    @classmethod
+    def _check_workspace_dotenv_allowed_keys(cls, value: Any) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        return normalize_dotenv_allowed_keys(value)
 
     @model_validator(mode="after")
     def _enforce_compute_only_fail_closed(self) -> SandboxConfig:
