@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -138,17 +138,25 @@ class AgentRunner:
     ) -> Any:
         resume = detect_resume(run_input)
         if resume is not None:
+            run_kwargs = dict(scope.run_kwargs)
+            _reject_reserved_kwargs(run_kwargs, _RESERVED_RESUME_KWARGS)
             return await resume_paused_run(
                 entity=self.agent,
                 session_id=scope.thread_id,
                 tool_messages=resume.tool_messages,
                 run_context=run_context,
-                run_kwargs=scope.run_kwargs,
+                run_kwargs=run_kwargs,
             )
 
         messages = run_input.messages or []
         await self._wrap_user_query(messages, scope)
         images, audio, videos, files = extract_media(messages)
+        run_kwargs = dict(scope.run_kwargs)
+        merged_images = _merge_media(images, run_kwargs.pop("images", None))
+        merged_audio = _merge_media(audio, run_kwargs.pop("audio", None))
+        merged_videos = _merge_media(videos, run_kwargs.pop("videos", None))
+        merged_files = _merge_media(files, run_kwargs.pop("files", None))
+        _reject_reserved_kwargs(run_kwargs, _RESERVED_ARUN_KWARGS)
         return self.agent.arun(
             input=extract_user_input(messages),
             stream=True,
@@ -156,12 +164,12 @@ class AgentRunner:
             session_id=scope.thread_id,
             user_id=scope.user_id,
             run_id=scope.run_id,
-            images=images or None,
-            audio=audio or None,
-            videos=videos or None,
-            files=files or None,
+            images=merged_images,
+            audio=merged_audio,
+            videos=merged_videos,
+            files=merged_files,
             run_context=run_context,
-            **scope.run_kwargs,
+            **run_kwargs,
         )
 
     async def _wrap_user_query(self, messages: Any, scope: RunScope) -> None:
@@ -229,6 +237,41 @@ def _replace_text_parts(parts: list[Any], text: str) -> list[Any]:
 
     media = [part for part in parts if not is_text(part)]
     return [TextInputContent(text=text), *media]
+
+
+_RESERVED_ARUN_KWARGS: frozenset[str] = frozenset(
+    {"input", "stream", "stream_events", "session_id", "user_id", "run_id", "run_context"}
+)
+_RESERVED_RESUME_KWARGS: frozenset[str] = frozenset(
+    {"run_id", "session_id", "requirements", "stream", "stream_events", "run_context"}
+)
+
+
+def _merge_media(extracted: Sequence[Any], extra: Any) -> list[Any] | None:
+    """Merge extracted AG-UI media with optional hook-provided ``scope.run_kwargs`` media.
+
+    Preserves order (extracted items first, then hook-provided items) and returns
+    ``None`` when empty. Treats ``str``/``bytes``/``bytearray``/``memoryview``,
+    mappings, and single media objects (including Pydantic ``BaseModel`` instances,
+    which iterate over their fields) as single items rather than iterating them.
+    """
+    merged: list[Any] = list(extracted)
+    if extra is not None:
+        if isinstance(extra, (str, bytes, bytearray, memoryview)):
+            merged.append(extra)
+        elif isinstance(extra, (Sequence, set, frozenset, Iterator)):
+            merged.extend(extra)
+        else:
+            merged.append(extra)
+    return merged or None
+
+
+def _reject_reserved_kwargs(run_kwargs: Mapping[str, Any], reserved: frozenset[str]) -> None:
+    """Fail fast when ``scope.run_kwargs`` overrides runner-managed keyword arguments."""
+    collisions = reserved.intersection(run_kwargs)
+    if collisions:
+        names = ", ".join(sorted(collisions))
+        raise TypeError(f"scope.run_kwargs cannot override runner-managed argument(s): {names}")
 
 
 __all__ = ["AgentRunner"]
