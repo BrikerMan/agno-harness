@@ -68,7 +68,12 @@ class RunScope:
     forwarded_props: Any = None
 
     # Extra keyword arguments for ``agent.arun()``. Pre-run hooks may add to it;
-    # the runner merges it into the call.
+    # the runner merges it into the call. Media keys (``images``, ``audio``,
+    # ``videos``, ``files``) are merged with any AG-UI extracted media on fresh
+    # runs and stripped before HITL resume; runner-managed keys (``input``,
+    # ``stream``, ``stream_events``, ``session_id``, ``user_id``, ``run_id``,
+    # ``run_context``, plus ``requirements`` and ``run_response`` on resume)
+    # cannot be set here.
     run_kwargs: dict[str, Any] = field(default_factory=dict)
 
     # Agno's per-run context, set by the runner once the run is under way.

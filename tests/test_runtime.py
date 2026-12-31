@@ -23,6 +23,7 @@ from agno_harness.runtime import (
     EVENT_SUBAGENT_START,
 )
 from agno_harness.runtime.parsers import subagent_steps_parser
+from agno_harness.runtime.runner import _RESERVED_ARUN_KWARGS, _RESERVED_RESUME_KWARGS
 
 from .conformance import assert_valid_agui_sequence, messages_from_events
 from .conftest import (
@@ -209,6 +210,447 @@ class TestPreRunHooks:
         events = await stream(runtime)
         snapshots = [e for e in events if e.type is EventType.STATE_SNAPSHOT]
         assert snapshots[0].snapshot == {"plan": "pro"}
+
+
+class TestRunKwargsMediaMerging:
+    async def test_hook_images_alone_without_agui_media_and_without_mutating_scope(self):
+        from agno.media import Image
+
+        hook_img = Image(url="https://example.com/hook.png", mime_type="image/png")
+        hook_list = [hook_img]
+        captured_scope: dict[str, object] = {}
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = hook_list
+            captured_scope["scope"] = scope
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] == [hook_img]
+        assert runtime.agent.last_kwargs["audio"] is None
+        assert runtime.agent.last_kwargs["videos"] is None
+        assert runtime.agent.last_kwargs["files"] is None
+        scope = captured_scope["scope"]
+        assert scope.run_kwargs["images"] is hook_list
+        assert hook_list == [hook_img]
+
+    async def test_hook_images_merged_with_agui_image_preserving_order(self):
+        from ag_ui.core.types import (
+            ImageInputContent,
+            InputContentUrlSource,
+            TextInputContent,
+            UserMessage,
+        )
+        from agno.media import Image
+
+        hook_img_1 = Image(url="https://example.com/hook-1.png", mime_type="image/png")
+        hook_img_2 = Image(url="https://example.com/hook-2.png", mime_type="image/png")
+        hook_list = [hook_img_1, hook_img_2]
+        captured_scope: dict[str, object] = {}
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = hook_list
+            captured_scope["scope"] = scope
+            if False:  # pragma: no cover
+                yield
+
+        msg = UserMessage(
+            id="m-img",
+            role="user",
+            content=[
+                TextInputContent(text="describe these"),
+                ImageInputContent(
+                    source=InputContentUrlSource(
+                        value="https://example.com/agui.png",
+                        mime_type="image/png",
+                    )
+                ),
+            ],
+        )
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime, make_input(messages=[msg]))
+
+        delivered = runtime.agent.last_kwargs["images"]
+        assert [img.url for img in delivered] == [
+            "https://example.com/agui.png",
+            "https://example.com/hook-1.png",
+            "https://example.com/hook-2.png",
+        ]
+        assert captured_scope["scope"].run_kwargs["images"] is hook_list
+        assert hook_list == [hook_img_1, hook_img_2]
+
+    async def test_hook_merges_audio_videos_and_files_with_agui_media(self):
+        from ag_ui.core.types import (
+            AudioInputContent,
+            DocumentInputContent,
+            InputContentUrlSource,
+            TextInputContent,
+            UserMessage,
+            VideoInputContent,
+        )
+        from agno.media import Audio, File, Video
+
+        hook_audio = Audio(url="https://example.com/hook.mp3", mime_type="audio/mpeg")
+        hook_video = Video(url="https://example.com/hook.mp4", mime_type="video/mp4")
+        hook_file = File(url="https://example.com/hook.pdf", mime_type="application/pdf")
+        captured_scope: dict[str, object] = {}
+
+        async def attach(scope):
+            scope.run_kwargs["audio"] = [hook_audio]
+            scope.run_kwargs["videos"] = [hook_video]
+            scope.run_kwargs["files"] = [hook_file]
+            captured_scope["scope"] = scope
+            if False:  # pragma: no cover
+                yield
+
+        msg = UserMessage(
+            id="m-media",
+            role="user",
+            content=[
+                TextInputContent(text="inspect attachments"),
+                AudioInputContent(
+                    source=InputContentUrlSource(
+                        value="https://example.com/agui.mp3",
+                        mime_type="audio/mpeg",
+                    )
+                ),
+                VideoInputContent(
+                    source=InputContentUrlSource(
+                        value="https://example.com/agui.mp4",
+                        mime_type="video/mp4",
+                    )
+                ),
+                DocumentInputContent(
+                    source=InputContentUrlSource(
+                        value="https://example.com/agui.pdf",
+                        mime_type="application/pdf",
+                    )
+                ),
+            ],
+        )
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime, make_input(messages=[msg]))
+
+        assert [a.url for a in runtime.agent.last_kwargs["audio"]] == [
+            "https://example.com/agui.mp3",
+            "https://example.com/hook.mp3",
+        ]
+        assert [v.url for v in runtime.agent.last_kwargs["videos"]] == [
+            "https://example.com/agui.mp4",
+            "https://example.com/hook.mp4",
+        ]
+        assert [f.url for f in runtime.agent.last_kwargs["files"]] == [
+            "https://example.com/agui.pdf",
+            "https://example.com/hook.pdf",
+        ]
+        scope = captured_scope["scope"]
+        assert scope.run_kwargs["audio"] == [hook_audio]
+        assert scope.run_kwargs["videos"] == [hook_video]
+        assert scope.run_kwargs["files"] == [hook_file]
+
+    @pytest.mark.parametrize("empty_value", [None, [], ()])
+    async def test_hook_empty_or_none_media_kwargs_never_raise_type_error(self, empty_value):
+        captured_scope: dict[str, object] = {}
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = empty_value
+            scope.run_kwargs["audio"] = empty_value
+            scope.run_kwargs["videos"] = empty_value
+            scope.run_kwargs["files"] = empty_value
+            captured_scope["scope"] = scope
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] is None
+        assert runtime.agent.last_kwargs["audio"] is None
+        assert runtime.agent.last_kwargs["videos"] is None
+        assert runtime.agent.last_kwargs["files"] is None
+        scope = captured_scope["scope"]
+        for key in ("images", "audio", "videos", "files"):
+            assert key in scope.run_kwargs
+            assert scope.run_kwargs[key] == empty_value
+
+    async def test_hook_empty_media_kwargs_preserve_agui_extracted_media(self):
+        from ag_ui.core.types import (
+            ImageInputContent,
+            InputContentUrlSource,
+            TextInputContent,
+            UserMessage,
+        )
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = []
+            scope.run_kwargs["audio"] = None
+            if False:  # pragma: no cover
+                yield
+
+        msg = UserMessage(
+            id="m-img-only",
+            role="user",
+            content=[
+                TextInputContent(text="look"),
+                ImageInputContent(
+                    source=InputContentUrlSource(
+                        value="https://example.com/agui.png",
+                        mime_type="image/png",
+                    )
+                ),
+            ],
+        )
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime, make_input(messages=[msg]))
+
+        assert [img.url for img in runtime.agent.last_kwargs["images"]] == [
+            "https://example.com/agui.png"
+        ]
+        assert runtime.agent.last_kwargs["audio"] is None
+
+    async def test_hook_media_handles_single_item_tuple_iterator_and_scalars(self):
+        from agno.media import Audio, File, Image, Video
+
+        single_img = Image(url="https://example.com/single.png", mime_type="image/png")
+        audio_tuple = (
+            Audio(url="https://example.com/a1.mp3", mime_type="audio/mpeg"),
+            Audio(url="https://example.com/a2.mp3", mime_type="audio/mpeg"),
+        )
+        video_item = Video(url="https://example.com/v1.mp4", mime_type="video/mp4")
+        raw_file = File(url="https://example.com/f1.pdf", mime_type="application/pdf")
+
+        async def attach(scope):
+            # Single Pydantic BaseModel (iterable over fields, must NOT be unpacked)
+            scope.run_kwargs["images"] = single_img
+            # Tuple sequence
+            scope.run_kwargs["audio"] = audio_tuple
+            # Generator / iterator
+            scope.run_kwargs["videos"] = (v for v in [video_item])
+            # Single BaseModel file
+            scope.run_kwargs["files"] = raw_file
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] == [single_img]
+        assert runtime.agent.last_kwargs["audio"] == list(audio_tuple)
+        assert runtime.agent.last_kwargs["videos"] == [video_item]
+        assert runtime.agent.last_kwargs["files"] == [raw_file]
+
+    async def test_hook_media_does_not_iterate_str_bytes_or_mapping(self):
+        mapping_item = {"url": "https://example.com/ref.pdf"}
+        mem_item = memoryview(b"raw-audio-view")
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = "https://example.com/raw.png"
+            scope.run_kwargs["audio"] = mem_item
+            scope.run_kwargs["videos"] = bytearray(b"raw-video")
+            scope.run_kwargs["files"] = mapping_item
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] == ["https://example.com/raw.png"]
+        assert runtime.agent.last_kwargs["audio"] == [mem_item]
+        assert runtime.agent.last_kwargs["videos"] == [bytearray(b"raw-video")]
+        assert runtime.agent.last_kwargs["files"] == [mapping_item]
+
+    async def test_hook_media_handles_sets_frozensets_empty_iterables_and_bytes(self):
+        from collections.abc import Set as AbstractSet
+
+        class CustomMediaSet(AbstractSet):
+            def __init__(self, items):
+                self._items = tuple(items)
+
+            def __contains__(self, value):
+                return value in self._items
+
+            def __iter__(self):
+                return iter(self._items)
+
+            def __len__(self):
+                return len(self._items)
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = {"https://example.com/set-img.png"}
+            scope.run_kwargs["audio"] = frozenset({"https://example.com/fs-audio.mp3"})
+            scope.run_kwargs["videos"] = CustomMediaSet(["https://example.com/custom-set.mp4"])
+            scope.run_kwargs["files"] = b"raw-file-bytes"
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] == ["https://example.com/set-img.png"]
+        assert runtime.agent.last_kwargs["audio"] == ["https://example.com/fs-audio.mp3"]
+        assert runtime.agent.last_kwargs["videos"] == ["https://example.com/custom-set.mp4"]
+        assert runtime.agent.last_kwargs["files"] == [b"raw-file-bytes"]
+
+    async def test_hook_media_empty_set_and_empty_generator_yield_none(self):
+        async def attach(scope):
+            scope.run_kwargs["images"] = set()
+            scope.run_kwargs["audio"] = frozenset()
+            scope.run_kwargs["videos"] = (x for x in ())
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] is None
+        assert runtime.agent.last_kwargs["audio"] is None
+        assert runtime.agent.last_kwargs["videos"] is None
+
+    async def test_hook_media_filters_none_items_from_sequences_and_iterators(self):
+        from agno.media import Image, Video
+
+        hook_img = Image(url="https://example.com/valid.png", mime_type="image/png")
+        hook_video = Video(url="https://example.com/valid.mp4", mime_type="video/mp4")
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = [hook_img, None]
+            scope.run_kwargs["audio"] = [None]
+            scope.run_kwargs["videos"] = (item for item in [None, hook_video, None])
+            scope.run_kwargs["files"] = (None, None)
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] == [hook_img]
+        assert runtime.agent.last_kwargs["audio"] is None
+        assert runtime.agent.last_kwargs["videos"] == [hook_video]
+        assert runtime.agent.last_kwargs["files"] is None
+
+    @pytest.mark.parametrize("reserved_key", sorted(_RESERVED_ARUN_KWARGS))
+    async def test_reserved_arun_kwargs_fail_fast(self, reserved_key):
+        async def bad_hook(scope):
+            scope.run_kwargs[reserved_key] = "override"
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(bad_hook)
+        events = await collect(runtime.stream_events(make_input()))
+        assert_valid_agui_sequence(events)
+        assert types_of(events)[-1] == "RUN_ERROR"
+        assert reserved_key in events[-1].message
+        assert "runner-managed" in events[-1].message
+
+    async def test_resume_copies_run_kwargs_and_strips_media_without_mutating_scope(
+        self, monkeypatch
+    ):
+        from ag_ui.core.types import ToolMessage
+        from agno.media import Audio, File, Image, Video
+
+        received_kwargs: dict[str, object] = {}
+
+        async def fake_resume(entity, session_id, tool_messages, run_context=None, run_kwargs=None):
+            assert run_kwargs is not None
+            received_kwargs.update(run_kwargs)
+            run_kwargs["mutated_by_resume"] = True
+
+            async def _stream():
+                yield content("resumed")
+                yield run_completed()
+
+            return _stream()
+
+        monkeypatch.setattr("agno_harness.runtime.runner.resume_paused_run", fake_resume)
+
+        hook_img = Image(url="https://example.com/hook.png", mime_type="image/png")
+        hook_audio = Audio(url="https://example.com/hook.mp3", mime_type="audio/mpeg")
+        hook_video = Video(url="https://example.com/hook.mp4", mime_type="video/mp4")
+        hook_file = File(url="https://example.com/hook.pdf", mime_type="application/pdf")
+        video_gen = (v for v in [hook_video])
+        captured_scope: dict[str, object] = {}
+
+        async def attach(scope):
+            scope.run_kwargs["retries"] = 3
+            scope.run_kwargs["images"] = [hook_img]
+            scope.run_kwargs["audio"] = [hook_audio]
+            scope.run_kwargs["videos"] = video_gen
+            scope.run_kwargs["files"] = [hook_file]
+            captured_scope["scope"] = scope
+            if False:  # pragma: no cover
+                yield
+
+        resume_input = make_input(
+            messages=[
+                ToolMessage(id="t1", role="tool", tool_call_id="c1", content='{"accepted": true}')
+            ]
+        )
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        events = await stream(runtime, resume_input)
+        assert text_of(events) == "resumed"
+        assert received_kwargs == {"retries": 3}
+        scope = captured_scope["scope"]
+        assert "mutated_by_resume" not in scope.run_kwargs
+        assert scope.run_kwargs["images"] == [hook_img]
+        assert scope.run_kwargs["audio"] == [hook_audio]
+        assert scope.run_kwargs["videos"] is video_gen
+        assert list(video_gen) == [hook_video]
+        assert scope.run_kwargs["files"] == [hook_file]
+
+    @pytest.mark.parametrize("reserved_key", sorted(_RESERVED_RESUME_KWARGS))
+    async def test_resume_rejects_all_reserved_kwargs(self, monkeypatch, reserved_key):
+        from ag_ui.core.types import ToolMessage
+
+        expected_reserved = {
+            "input",
+            "requirements",
+            "run_context",
+            "run_id",
+            "run_response",
+            "session_id",
+            "stream",
+            "stream_events",
+            "user_id",
+        }
+        assert set(_RESERVED_RESUME_KWARGS) == expected_reserved
+
+        async def fake_resume(entity, session_id, tool_messages, run_context=None, run_kwargs=None):
+            raise AssertionError("resume_paused_run must not be called for reserved kwargs")
+
+        monkeypatch.setattr("agno_harness.runtime.runner.resume_paused_run", fake_resume)
+
+        async def bad_resume_hook(scope):
+            scope.run_kwargs[reserved_key] = "override"
+            if False:  # pragma: no cover
+                yield
+
+        resume_input = make_input(
+            messages=[
+                ToolMessage(id="t1", role="tool", tool_call_id="c1", content='{"accepted": true}')
+            ]
+        )
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(bad_resume_hook)
+        events = await collect(runtime.stream_events(resume_input))
+        assert_valid_agui_sequence(events)
+        assert types_of(events)[-1] == "RUN_ERROR"
+        assert reserved_key in events[-1].message
+        assert "runner-managed" in events[-1].message
 
 
 class TestPostRunHooks:
