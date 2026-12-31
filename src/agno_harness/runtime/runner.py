@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from typing import Any
 
@@ -139,6 +140,8 @@ class AgentRunner:
         resume = detect_resume(run_input)
         if resume is not None:
             run_kwargs = dict(scope.run_kwargs)
+            for key in _MEDIA_KWARGS:
+                run_kwargs.pop(key, None)
             _reject_reserved_kwargs(run_kwargs, _RESERVED_RESUME_KWARGS)
             return await resume_paused_run(
                 entity=self.agent,
@@ -239,28 +242,30 @@ def _replace_text_parts(parts: list[Any], text: str) -> list[Any]:
     return [TextInputContent(text=text), *media]
 
 
+_MEDIA_KWARGS: tuple[str, ...] = ("images", "audio", "videos", "files")
 _RESERVED_ARUN_KWARGS: frozenset[str] = frozenset(
     {"input", "stream", "stream_events", "session_id", "user_id", "run_id", "run_context"}
 )
-_RESERVED_RESUME_KWARGS: frozenset[str] = frozenset(
-    {"run_id", "session_id", "requirements", "stream", "stream_events", "run_context"}
+_RESERVED_RESUME_KWARGS: frozenset[str] = _RESERVED_ARUN_KWARGS | frozenset(
+    {"requirements", "run_response"}
 )
 
 
 def _merge_media(extracted: Sequence[Any], extra: Any) -> list[Any] | None:
     """Merge extracted AG-UI media with optional hook-provided ``scope.run_kwargs`` media.
 
-    Preserves order (extracted items first, then hook-provided items) and returns
-    ``None`` when empty. Treats ``str``/``bytes``/``bytearray``/``memoryview``,
-    mappings, and single media objects (including Pydantic ``BaseModel`` instances,
-    which iterate over their fields) as single items rather than iterating them.
+    Preserves order (extracted items first, then hook-provided items), filters
+    ``None`` elements from sequences/sets/iterators, and returns ``None`` when
+    empty. Treats ``str``/``bytes``/``bytearray``/``memoryview``, mappings, and
+    single media objects (including Pydantic ``BaseModel`` instances, which
+    iterate over their fields) as single items rather than iterating them.
     """
     merged: list[Any] = list(extracted)
     if extra is not None:
         if isinstance(extra, (str, bytes, bytearray, memoryview)):
             merged.append(extra)
-        elif isinstance(extra, (Sequence, set, frozenset, Iterator)):
-            merged.extend(extra)
+        elif isinstance(extra, (Sequence, AbstractSet, Iterator)):
+            merged.extend(item for item in extra if item is not None)
         else:
             merged.append(extra)
     return merged or None

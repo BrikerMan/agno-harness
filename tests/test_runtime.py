@@ -23,6 +23,7 @@ from agno_harness.runtime import (
     EVENT_SUBAGENT_START,
 )
 from agno_harness.runtime.parsers import subagent_steps_parser
+from agno_harness.runtime.runner import _RESERVED_ARUN_KWARGS, _RESERVED_RESUME_KWARGS
 
 from .conformance import assert_valid_agui_sequence, messages_from_events
 from .conftest import (
@@ -449,10 +450,11 @@ class TestRunKwargsMediaMerging:
 
     async def test_hook_media_does_not_iterate_str_bytes_or_mapping(self):
         mapping_item = {"url": "https://example.com/ref.pdf"}
+        mem_item = memoryview(b"raw-audio-view")
 
         async def attach(scope):
             scope.run_kwargs["images"] = "https://example.com/raw.png"
-            scope.run_kwargs["audio"] = b"raw-audio-bytes"
+            scope.run_kwargs["audio"] = mem_item
             scope.run_kwargs["videos"] = bytearray(b"raw-video")
             scope.run_kwargs["files"] = mapping_item
             if False:  # pragma: no cover
@@ -463,14 +465,83 @@ class TestRunKwargsMediaMerging:
         await stream(runtime)
 
         assert runtime.agent.last_kwargs["images"] == ["https://example.com/raw.png"]
-        assert runtime.agent.last_kwargs["audio"] == [b"raw-audio-bytes"]
+        assert runtime.agent.last_kwargs["audio"] == [mem_item]
         assert runtime.agent.last_kwargs["videos"] == [bytearray(b"raw-video")]
         assert runtime.agent.last_kwargs["files"] == [mapping_item]
 
-    @pytest.mark.parametrize(
-        "reserved_key",
-        ["input", "stream", "stream_events", "session_id", "user_id", "run_id", "run_context"],
-    )
+    async def test_hook_media_handles_sets_frozensets_empty_iterables_and_bytes(self):
+        from collections.abc import Set as AbstractSet
+
+        class CustomMediaSet(AbstractSet):
+            def __init__(self, items):
+                self._items = tuple(items)
+
+            def __contains__(self, value):
+                return value in self._items
+
+            def __iter__(self):
+                return iter(self._items)
+
+            def __len__(self):
+                return len(self._items)
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = {"https://example.com/set-img.png"}
+            scope.run_kwargs["audio"] = frozenset({"https://example.com/fs-audio.mp3"})
+            scope.run_kwargs["videos"] = CustomMediaSet(["https://example.com/custom-set.mp4"])
+            scope.run_kwargs["files"] = b"raw-file-bytes"
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] == ["https://example.com/set-img.png"]
+        assert runtime.agent.last_kwargs["audio"] == ["https://example.com/fs-audio.mp3"]
+        assert runtime.agent.last_kwargs["videos"] == ["https://example.com/custom-set.mp4"]
+        assert runtime.agent.last_kwargs["files"] == [b"raw-file-bytes"]
+
+    async def test_hook_media_empty_set_and_empty_generator_yield_none(self):
+        async def attach(scope):
+            scope.run_kwargs["images"] = set()
+            scope.run_kwargs["audio"] = frozenset()
+            scope.run_kwargs["videos"] = (x for x in ())
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] is None
+        assert runtime.agent.last_kwargs["audio"] is None
+        assert runtime.agent.last_kwargs["videos"] is None
+
+    async def test_hook_media_filters_none_items_from_sequences_and_iterators(self):
+        from agno.media import Image, Video
+
+        hook_img = Image(url="https://example.com/valid.png", mime_type="image/png")
+        hook_video = Video(url="https://example.com/valid.mp4", mime_type="video/mp4")
+
+        async def attach(scope):
+            scope.run_kwargs["images"] = [hook_img, None]
+            scope.run_kwargs["audio"] = [None]
+            scope.run_kwargs["videos"] = (item for item in [None, hook_video, None])
+            scope.run_kwargs["files"] = (None, None)
+            if False:  # pragma: no cover
+                yield
+
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(attach)
+        await stream(runtime)
+
+        assert runtime.agent.last_kwargs["images"] == [hook_img]
+        assert runtime.agent.last_kwargs["audio"] is None
+        assert runtime.agent.last_kwargs["videos"] == [hook_video]
+        assert runtime.agent.last_kwargs["files"] is None
+
+    @pytest.mark.parametrize("reserved_key", sorted(_RESERVED_ARUN_KWARGS))
     async def test_reserved_arun_kwargs_fail_fast(self, reserved_key):
         async def bad_hook(scope):
             scope.run_kwargs[reserved_key] = "override"
@@ -485,8 +556,11 @@ class TestRunKwargsMediaMerging:
         assert reserved_key in events[-1].message
         assert "runner-managed" in events[-1].message
 
-    async def test_resume_copies_run_kwargs_and_rejects_reserved_keys(self, monkeypatch):
+    async def test_resume_copies_run_kwargs_and_strips_media_without_mutating_scope(
+        self, monkeypatch
+    ):
         from ag_ui.core.types import ToolMessage
+        from agno.media import Audio, File, Image, Video
 
         received_kwargs: dict[str, object] = {}
 
@@ -503,10 +577,19 @@ class TestRunKwargsMediaMerging:
 
         monkeypatch.setattr("agno_harness.runtime.runner.resume_paused_run", fake_resume)
 
+        hook_img = Image(url="https://example.com/hook.png", mime_type="image/png")
+        hook_audio = Audio(url="https://example.com/hook.mp3", mime_type="audio/mpeg")
+        hook_video = Video(url="https://example.com/hook.mp4", mime_type="video/mp4")
+        hook_file = File(url="https://example.com/hook.pdf", mime_type="application/pdf")
+        video_gen = (v for v in [hook_video])
         captured_scope: dict[str, object] = {}
 
         async def attach(scope):
             scope.run_kwargs["retries"] = 3
+            scope.run_kwargs["images"] = [hook_img]
+            scope.run_kwargs["audio"] = [hook_audio]
+            scope.run_kwargs["videos"] = video_gen
+            scope.run_kwargs["files"] = [hook_file]
             captured_scope["scope"] = scope
             if False:  # pragma: no cover
                 yield
@@ -521,20 +604,53 @@ class TestRunKwargsMediaMerging:
         events = await stream(runtime, resume_input)
         assert text_of(events) == "resumed"
         assert received_kwargs == {"retries": 3}
-        assert "mutated_by_resume" not in captured_scope["scope"].run_kwargs
+        scope = captured_scope["scope"]
+        assert "mutated_by_resume" not in scope.run_kwargs
+        assert scope.run_kwargs["images"] == [hook_img]
+        assert scope.run_kwargs["audio"] == [hook_audio]
+        assert scope.run_kwargs["videos"] is video_gen
+        assert list(video_gen) == [hook_video]
+        assert scope.run_kwargs["files"] == [hook_file]
+
+    @pytest.mark.parametrize("reserved_key", sorted(_RESERVED_RESUME_KWARGS))
+    async def test_resume_rejects_all_reserved_kwargs(self, monkeypatch, reserved_key):
+        from ag_ui.core.types import ToolMessage
+
+        expected_reserved = {
+            "input",
+            "requirements",
+            "run_context",
+            "run_id",
+            "run_response",
+            "session_id",
+            "stream",
+            "stream_events",
+            "user_id",
+        }
+        assert set(_RESERVED_RESUME_KWARGS) == expected_reserved
+
+        async def fake_resume(entity, session_id, tool_messages, run_context=None, run_kwargs=None):
+            raise AssertionError("resume_paused_run must not be called for reserved kwargs")
+
+        monkeypatch.setattr("agno_harness.runtime.runner.resume_paused_run", fake_resume)
 
         async def bad_resume_hook(scope):
-            scope.run_kwargs["session_id"] = "hijack"
+            scope.run_kwargs[reserved_key] = "override"
             if False:  # pragma: no cover
                 yield
 
-        runtime2 = runtime_for([run_completed()])
-        runtime2.on_pre_run(bad_resume_hook)
-        events2 = await collect(runtime2.stream_events(resume_input))
-        assert_valid_agui_sequence(events2)
-        assert types_of(events2)[-1] == "RUN_ERROR"
-        assert "session_id" in events2[-1].message
-        assert "runner-managed" in events2[-1].message
+        resume_input = make_input(
+            messages=[
+                ToolMessage(id="t1", role="tool", tool_call_id="c1", content='{"accepted": true}')
+            ]
+        )
+        runtime = runtime_for([run_completed()])
+        runtime.on_pre_run(bad_resume_hook)
+        events = await collect(runtime.stream_events(resume_input))
+        assert_valid_agui_sequence(events)
+        assert types_of(events)[-1] == "RUN_ERROR"
+        assert reserved_key in events[-1].message
+        assert "runner-managed" in events[-1].message
 
 
 class TestPostRunHooks:
